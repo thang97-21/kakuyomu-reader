@@ -1,0 +1,87 @@
+# ============================================================================
+# Kakuyomu Reader — model configuration
+# Deploy-time defaults. A live override lives in DynamoDB (readerConfig)
+# and is edited through the reader's Settings screen — see PLAN.md's "Model
+# configuration and per-series manifest" section for why this file is never
+# rewritten by the running app (Lambda has no reliable
+# writable filesystem across scale-out instances).
+#
+# This keeps the main MTLS DeepSeek economics where they matter: a stable
+# system-prompt prefix, a persistent ordered conversation, server-side
+# auto-prefix caching, and compaction only when the context window demands it.
+# Reader-specific Phase-2 tool rounds remain out of scope. Provider-returned
+# thinking is retained only as a local debugging artifact: never in S3,
+# DynamoDB, reader responses, or exports. Lambda's /tmp copy is ephemeral.
+# ============================================================================
+
+deepseek:
+  model: deepseek-v4-flash          # deepseek-v4-flash | deepseek-v4-pro
+  # Anthropic-compatible Messages endpoint — same one the main pipeline's
+  # deepseek_client.py uses. Not a UI-editable knob; changing it is a config
+  # file / redeploy action, not a Settings-screen action.
+  endpoint: https://api.deepseek.com/anthropic
+  api_key_env: DEEPSEEK_API_KEY
+  http_timeout_seconds: 600
+
+  # DeepSeek's Anthropic endpoint automatically caches the longest stable
+  # request prefix. No cache_control markers are required: the fixed system
+  # prompt and append-only prior-turn messages are the cacheable prefix.
+  caching:
+    enabled: true
+    cache_monitor:
+      enabled: true
+      warn_threshold_cache_hit_ratio: 0.70
+
+  # One transcript per Kakuyomu series, persisted in S3 with a DynamoDB
+  # version record. Earlier episodes are replayed as a compact "already
+  # translated" user stub plus their accepted EN answer; their JP source is
+  # retained only in persisted state for checkpoint construction, never
+  # re-sent as a translation target.
+  conversation:
+    enabled: true
+    context_window: 1000000
+    recent_verbatim_episodes: 2
+    include_exact_jp_task: true
+    checkpoint_trigger_ratio: 0.85
+    checkpoint_max_output_tokens: 32000
+    checkpoint_stuck_guard_turns: 2
+    soft_notice_ratio: 0.60
+    checkpoint_force_ratio: 0.95
+    fail_closed_on_checkpoint_error: true
+
+# One call per new episode, on demand, when a reader opens it.
+episode_translation:
+  system_prompt: reference/translation_instruction.md
+  max_output_tokens: 384000
+  top_p: 0.95
+  thinking:
+    # DeepSeek's Anthropic-format endpoint rejects an explicit top_p/temperature
+    # when thinking is enabled — the client omits top_p entirely in that case,
+    # same constraint the main pipeline's config already documents.
+    #
+    # Confirmed live (2026-08-24): with thinking disabled (or starved), this
+    # model intermittently drifts to Chinese output despite the English-only
+    # system prompt — 1 of 3 sampled calls at budget_tokens near zero. A
+    # 24000-token budget produced reliable, well-structured English across
+    # repeat calls. This isn't a cost knob to shrink casually; starving it
+    # is a silent wrong-language failure mode, not a savings.
+    enabled: true
+    budget_tokens: 16000
+
+# This is deliberately deploy-time-only and absent from the Settings API.
+# On a developer machine it resolves to ./THINKING; in Lambda it resolves to
+# /tmp/THINKING, which disappears when the execution environment is recycled.
+thinking_log:
+  enabled: true
+  output_dir: THINKING
+
+# One call per newly-tracked series — title/author/synopsis only, not a
+# chapter, so it gets its own much smaller ceiling rather than sharing the
+# episode call's.
+metadata_translation:
+  system_prompt: src/Deepseek/prompt/metadata_prompt_deepseek_en.xml
+  max_output_tokens: 16000
+  top_p: 0.95
+  thinking:
+    enabled: true
+    budget_tokens: 8000

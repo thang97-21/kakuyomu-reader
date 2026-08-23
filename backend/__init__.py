@@ -1,0 +1,1 @@
+"""Kakuyomu Reader backend package."""

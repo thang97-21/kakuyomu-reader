@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import secrets
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from typing import Annotated, Any
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+try:  # Lambda deploys backend/ as the package root.
+    from config import deep_merge, effective_config
+    from conversation import CHECKPOINT_SYSTEM, ReaderConversation
+    from deepseek import DeepSeekTranslator
+    from prompts import episode_user_prompt
+    from storage import AWSStorage, ConversationConflict, MemoryStorage, Storage
+    from thinking_log import write_thinking_log
+except ModuleNotFoundError:  # Repository-root tests retain normal package imports.
+    from backend.config import deep_merge, effective_config
+    from backend.conversation import CHECKPOINT_SYSTEM, ReaderConversation
+    from backend.deepseek import DeepSeekTranslator
+    from backend.prompts import episode_user_prompt
+    from backend.storage import AWSStorage, ConversationConflict, MemoryStorage, Storage
+    from backend.thinking_log import write_thinking_log
+
+ROOT = Path(__file__).resolve().parents[1]
+EPISODE_PROMPT = (ROOT / "reference" / "translation_instruction.md").read_text(encoding="utf-8")
+METADATA_PROMPT = (ROOT / "src" / "Deepseek" / "prompt" / "metadata_prompt_deepseek_en.xml").read_text(encoding="utf-8")
+WORK_URL = re.compile(r"^https://kakuyomu\.jp/works/(?P<id>\d+)/?$")
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="Kakuyomu Reader API", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["https://kakuyomu.jp"], allow_methods=["GET", "POST", "PATCH", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
+
+
+def build_storage() -> Storage:
+    return MemoryStorage() if os.environ.get("READER_STORAGE", "aws").lower() == "memory" else AWSStorage()
+
+
+app.state.storage = build_storage() if os.environ.get("READER_DYNAMODB_TABLE") or os.environ.get("READER_STORAGE") == "memory" else None
+
+
+def get_storage() -> Storage:
+    if app.state.storage is None:
+        raise HTTPException(status_code=503, detail="Storage is not configured")
+    return app.state.storage
+
+
+def require_ingestion(authorization: Annotated[str | None, Header()] = None) -> None:
+    expected = os.environ.get("INGEST_BEARER_TOKEN")
+    if not expected or not authorization or not authorization.startswith("Bearer ") or not secrets.compare_digest(authorization.removeprefix("Bearer "), expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid ingestion credential")
+
+
+def interactive_user(request: Request) -> str:
+    if os.environ.get("REQUIRE_INTERACTIVE_AUTH", "true").lower() != "true":
+        return "local-dev"
+    claims = request.scope.get("aws.event", {}).get("requestContext", {}).get("authorizer", {}).get("jwt", {}).get("claims", {})
+    user_id = str(claims.get("sub") or "")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in through Amazon Cognito")
+    return user_id
+
+
+def require_series_creator(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """Add-series is reachable from two untrusted-by-default callers: the logged-in
+    SPA (carries an API Gateway-verified Cognito JWT) and the userscript's injected
+    button on kakuyomu.jp (carries only the ingestion bearer token). Accept either;
+    reject a caller presenting neither, so the route isn't left open to anyone who
+    merely has the URL."""
+    expected = os.environ.get("INGEST_BEARER_TOKEN")
+    if expected and authorization and authorization.startswith("Bearer ") and secrets.compare_digest(authorization.removeprefix("Bearer "), expected):
+        return
+    interactive_user(request)
+
+
+class SeriesCreate(BaseModel):
+    url: str
+class MetadataInput(BaseModel):
+    titleRaw: str = Field(min_length=1, max_length=1000)
+    authorRaw: str = Field(default="", max_length=1000)
+    synopsisRaw: str = Field(default="", max_length=20000)
+class EpisodeInput(BaseModel):
+    seriesId: str
+    episodeId: str
+    order: int = Field(ge=1)
+    title: str
+    chapterRaw: str | None = None
+    publishedAt: str | None = None
+    rawText: str = Field(min_length=1, max_length=1_000_000)
+class ProgressInput(BaseModel):
+    lastReadEpisodeId: str
+class ThinkingOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    budget_tokens: int | None = Field(default=None, ge=1024, le=128000)
+class CallConfigOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_output_tokens: int | None = Field(default=None, ge=256, le=384000)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    thinking: ThinkingOverride | None = None
+class ConfigOverride(BaseModel):
+    """PATCH /api/config's allowlist. Deliberately excludes endpoint/api_key_env/
+    http_timeout_seconds and either prompt path — those are deploy-time config,
+    not knobs; extra='forbid' on every nested model rejects anything else."""
+    model_config = ConfigDict(extra="forbid")
+    model: str | None = None
+    episode_translation: CallConfigOverride | None = None
+    metadata_translation: CallConfigOverride | None = None
+
+    @field_validator("model")
+    @classmethod
+    def _known_model(cls, value: str | None) -> str | None:
+        if value is not None and value not in {"deepseek-v4-flash", "deepseek-v4-pro"}:
+            raise ValueError("model must be deepseek-v4-flash or deepseek-v4-pro")
+        return value
+
+
+def translator(deepseek_config: dict[str, Any]) -> DeepSeekTranslator:
+    return DeepSeekTranslator(
+        model=deepseek_config["model"],
+        endpoint=deepseek_config["endpoint"],
+        http_timeout_seconds=deepseek_config["http_timeout_seconds"],
+    )
+
+
+def _thinking_log_directory(config: dict[str, Any]) -> Path | None:
+    """Resolve debug-only reasoning storage without letting it enter Storage.
+
+    Lambda's writable filesystem is limited to /tmp and is intentionally
+    ephemeral. A developer may override the local destination with
+    READER_THINKING_LOG_DIR for a one-off diagnostic run; it does not alter
+    model behavior or the persisted reader config.
+    """
+    logging_config = config.get("thinking_log", {})
+    if not logging_config.get("enabled", False):
+        return None
+    configured = Path(os.environ.get("READER_THINKING_LOG_DIR") or logging_config.get("output_dir", "THINKING"))
+    if configured.is_absolute():
+        return configured
+    return (Path("/tmp") if os.environ.get("AWS_LAMBDA_FUNCTION_NAME") else ROOT) / configured
+
+
+def _archive_thinking_log(config: dict[str, Any], *, series_id: str, episode_id: str, thinking: str | None) -> None:
+    output_dir = _thinking_log_directory(config)
+    if output_dir is None:
+        return
+    # IDs originate in a URL, but still do not hand filesystem path parsing a
+    # reason to become creative.
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{series_id}_{episode_id}")
+    try:
+        write_thinking_log(
+            output_dir=output_dir,
+            episode_id=safe_id,
+            model=config["deepseek"]["model"],
+            api_thinking=thinking,
+        )
+    except OSError:
+        # Debug retention must never turn a successful paid translation into a
+        # failed reader request merely because a local disk filled up.
+        logger.warning("Could not write debug-only DeepSeek thinking log for episode %s", safe_id, exc_info=True)
+
+
+@app.get("/api/health")
+def health(_: str = Depends(interactive_user)) -> dict[str, bool]:
+    return {"ok": True}
+
+@app.get("/api/series")
+def list_series(_: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    return {"series": store.list_series()}
+
+@app.post("/api/series")
+def add_series(body: SeriesCreate, _: None = Depends(require_series_creator), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    match = WORK_URL.fullmatch(body.url.strip())
+    if not match:
+        raise HTTPException(status_code=422, detail="Expected a canonical https://kakuyomu.jp/works/{id} URL")
+    return store.add_series({
+        "id": match.group("id"), "platform": "kakuyomu", "status": "pending",
+        "titleEn": "", "authorEn": "", "synopsisEn": "",
+        "createdAt": datetime.now(UTC).isoformat(),
+    })
+
+@app.post("/api/series/{series_id}/metadata")
+def save_metadata(series_id: str, body: MetadataInput, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    if not store.get_series(series_id):
+        raise HTTPException(status_code=404, detail="Series not found")
+    config = effective_config(store.get_config())
+    call_config = config["metadata_translation"]
+    prompt = f"<series_metadata>\n<title>{body.titleRaw}</title>\n<author>{body.authorRaw}</author>\n<synopsis>{body.synopsisRaw}</synopsis>\n</series_metadata>"
+    try:
+        result = json.loads(translator(config["deepseek"]).translate(
+            METADATA_PROMPT, prompt,
+            max_output_tokens=call_config["max_output_tokens"],
+            top_p=call_config["top_p"],
+            thinking=call_config["thinking"],
+        ))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="Metadata translator returned invalid JSON") from exc
+    if not all(isinstance(result.get(key), str) for key in ("titleEn", "authorEn", "synopsisEn")):
+        raise HTTPException(status_code=502, detail="Metadata translator returned an invalid shape")
+    store.update_series_metadata(series_id, {
+        **result,
+        "titleRaw": body.titleRaw,
+        "authorRaw": body.authorRaw,
+        "synopsisRaw": body.synopsisRaw,
+        "updatedAt": datetime.now(UTC).isoformat(),
+    })
+    return {"ok": True}
+
+@app.post("/api/episodes")
+def save_episode(body: EpisodeInput, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    if not store.get_series(body.seriesId):
+        raise HTTPException(status_code=404, detail="Series not found")
+    store.save_episode(body.model_dump())
+    return {"ok": True}
+
+@app.get("/api/series/{series_id}/episodes")
+def list_episodes(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, list[dict[str, Any]]]:
+    if not store.get_series(series_id):
+        raise HTTPException(status_code=404, detail="Series not found")
+    episodes = []
+    for episode in store.list_episodes(series_id):
+        full = store.get_episode(series_id, episode["episodeId"]) or {}
+        episodes.append({key: episode.get(key) for key in ("episodeId", "order", "title", "chapterRaw", "publishedAt")} | {"translated": bool(full.get("translatedText"))})
+    return {"episodes": episodes}
+
+@app.get("/api/episodes/{series_id}/{episode_id}")
+def get_episode(series_id: str, episode_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    episode = store.get_episode(series_id, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    return {"rawText": episode["rawText"], "translatedText": episode.get("translatedText")}
+
+@app.post("/api/episodes/{series_id}/{episode_id}/translate")
+def translate_episode(series_id: str, episode_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, str]:
+    episode = store.get_episode(series_id, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    if episode.get("translatedText"):
+        return {"translatedText": episode["translatedText"]}
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    config = effective_config(store.get_config())
+    call_config = config["episode_translation"]
+    model_config = config["deepseek"]
+    make_prompt = lambda item: episode_user_prompt(series, item)
+    prior = [
+        item for item in (store.get_episode(series_id, row["episodeId"]) for row in store.list_episodes(series_id))
+        if item and item["order"] < episode["order"] and item.get("translatedText")
+    ]
+    conversation = ReaderConversation(
+        series_id=series_id, model=model_config["model"], endpoint=model_config["endpoint"], system=EPISODE_PROMPT,
+        config=model_config.get("conversation", {}), persisted=store.get_conversation(series_id),
+    )
+    conversation.synchronize(prior, make_prompt=make_prompt)
+    prompt = make_prompt(episode)
+    request = conversation.prepare(prompt, max_output_tokens=call_config["max_output_tokens"])
+    client = translator(model_config)
+    if request["checkpointRequired"]:
+        checkpoint = client.complete(CHECKPOINT_SYSTEM, [{"role": "user", "content": conversation.checkpoint_input()}],
+            max_output_tokens=model_config["conversation"]["checkpoint_max_output_tokens"], top_p=call_config["top_p"], thinking=call_config["thinking"])
+        try:
+            conversation.apply_checkpoint(checkpoint.text)
+        except RuntimeError:
+            if model_config["conversation"].get("fail_closed_on_checkpoint_error", True):
+                raise
+        request = conversation.prepare(prompt, max_output_tokens=call_config["max_output_tokens"])
+    if request["overflow"]:
+        raise HTTPException(status_code=422, detail="Conversation exceeds the configured DeepSeek context capacity")
+    result = client.complete(
+        request["system"], request["messages"],
+        max_output_tokens=call_config["max_output_tokens"],
+        top_p=call_config["top_p"],
+        thinking=call_config["thinking"],
+    )
+    store.save_translation(series_id, episode_id, result.text)
+    _archive_thinking_log(config, series_id=series_id, episode_id=episode_id, thinking=result.thinking_content)
+    conversation.commit(episode=episode, prompt=prompt, text=result.text, usage=result.usage, caching=model_config.get("caching", {}))
+    try:
+        store.save_conversation(series_id, conversation.state, expected_version=conversation.version)
+    except ConversationConflict:
+        # Translation is already durable; a later request reseeds the canonical
+        # episode order, which is safer than overwriting another Lambda's turn.
+        pass
+    return {"translatedText": result.text}
+
+@app.patch("/api/progress/{series_id}")
+def set_progress(series_id: str, body: ProgressInput, user: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    if not store.get_episode(series_id, body.lastReadEpisodeId):
+        raise HTTPException(status_code=404, detail="Episode not found")
+    store.set_progress(user, series_id, body.lastReadEpisodeId)
+    return {"ok": True}
+
+@app.get("/api/progress/{series_id}")
+def get_progress(series_id: str, user: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    return store.get_progress(user, series_id) or {"lastReadEpisodeId": None}
+
+def _translated_title(translated: str, fallback: str) -> str:
+    """Same '## Episode Title' line the frontend's article() parser reads —
+    the raw scraped title is Japanese, which regex-strips to nothing below."""
+    for line in translated.splitlines():
+        if line.startswith("## "):
+            return line[3:].strip()
+    return fallback
+
+
+def _build_manifest(series: dict[str, Any], store: Storage) -> dict[str, Any]:
+    """Computed from Storage on every call, never persisted separately —
+    Table Storage is already the source of truth; a stored second copy of
+    this shape is exactly the drift risk a manifest is supposed to prevent."""
+    episodes = []
+    for episode in store.list_episodes(series["id"]):
+        full = store.get_episode(series["id"], episode["episodeId"]) or {}
+        episodes.append({
+            "episodeId": episode["episodeId"],
+            "order": episode["order"],
+            "titleRaw": episode["title"],
+            "chapterRaw": episode.get("chapterRaw"),
+            "publishedAt": episode.get("publishedAt"),
+            "translationStatus": "translated" if full.get("translatedText") else "untranslated",
+        })
+    return {
+        "version": "1.0",
+        "seriesId": series["id"],
+        "platform": series.get("platform", "kakuyomu"),
+        "createdAt": series.get("createdAt"),
+        "updatedAt": series.get("updatedAt"),
+        "syncState": {"status": series.get("status", "pending"), "episodeCount": len(episodes)},
+        "metadata": {
+            "titleRaw": series.get("titleRaw", ""),
+            "authorRaw": series.get("authorRaw", ""),
+            "synopsisRaw": series.get("synopsisRaw", ""),
+        },
+        "metadataEn": {
+            "title": series.get("titleEn", ""),
+            "author": series.get("authorEn", ""),
+            "synopsis": series.get("synopsisEn", ""),
+        },
+        "chapters": series.get("chapters") or [],
+        "episodes": episodes,
+    }
+
+
+@app.get("/api/series/{series_id}/manifest")
+def get_manifest(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    return _build_manifest(series, store)
+
+
+@app.get("/api/config")
+def get_config(_: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    return effective_config(store.get_config())
+
+
+@app.patch("/api/config")
+def patch_config(body: ConfigOverride, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if body.model is not None:
+        patch["deepseek"] = {"model": body.model}
+    if body.episode_translation is not None:
+        patch["episode_translation"] = body.episode_translation.model_dump(exclude_none=True)
+    if body.metadata_translation is not None:
+        patch["metadata_translation"] = body.metadata_translation.model_dump(exclude_none=True)
+    merged_override = deep_merge(store.get_config() or {}, patch)
+    store.set_config(merged_override)
+    return effective_config(merged_override)
+
+
+@app.get("/api/series/{series_id}/export")
+def export_series(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> Response:
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    skipped = 0
+    stream = BytesIO()
+    with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
+        for episode in store.list_episodes(series_id):
+            full = store.get_episode(series_id, episode["episodeId"])
+            if not full or not full.get("translatedText"):
+                skipped += 1
+                continue
+            title = _translated_title(full["translatedText"], episode["episodeId"])
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", title).strip("-") or episode["episodeId"]
+            archive.writestr(f"{episode['order']:03d}_{slug}.md", full["translatedText"])
+        archive.writestr("manifest.json", json.dumps(_build_manifest(series, store), ensure_ascii=False, indent=2))
+        archive.writestr("README.txt", f"Skipped untranslated episodes: {skipped}\n")
+    return Response(stream.getvalue(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{series_id}-translated.zip"', "X-Skipped-Episodes": str(skipped)})

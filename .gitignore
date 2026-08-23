@@ -1,0 +1,15 @@
+# Secrets and local AWS configuration belong to the machine, not the repository.
+.aws-sam/
+frontend/config.js
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.venv/
+.venv-sam/
+THINKING/
+deepseek-live-smoke.json
+frontend/node_modules/
+frontend/dist/
+dev/
