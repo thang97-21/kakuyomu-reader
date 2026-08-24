@@ -84,13 +84,67 @@ Resources:
       Events:
         AddSeries:
           Type: HttpApi
-          Properties: { ApiId: !Ref ReaderApi, Path: /api/series, Method: POST, Auth: { Authorizer: NONE } }
+          # Not /api/series: that path already resolves to ReaderFunction's
+          # /api/{proxy+} catch-all with the default Cognito authorizer, for
+          # the signed-in SPA. HttpApi route auth is all-or-nothing per
+          # path+method, so this bearer-only caller (the userscript, which
+          # never has a Cognito session) needs its own distinct path.
+          Properties: { ApiId: !Ref ReaderApi, Path: /api/ingest/series, Method: POST, Auth: { Authorizer: NONE } }
+        IngestSeriesStatus:
+          Type: HttpApi
+          Properties: { ApiId: !Ref ReaderApi, Path: '/api/ingest/series/{series_id}', Method: GET, Auth: { Authorizer: NONE } }
         Metadata:
           Type: HttpApi
           Properties: { ApiId: !Ref ReaderApi, Path: '/api/series/{series_id}/metadata', Method: POST, Auth: { Authorizer: NONE } }
         Episode:
           Type: HttpApi
           Properties: { ApiId: !Ref ReaderApi, Path: /api/episodes, Method: POST, Auth: { Authorizer: NONE } }
+
+  SweepFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: backend.sweep_handler.handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ReaderTable }
+        - S3CrudPolicy: { BucketName: !Ref ReaderContentBucket }
+      # No Events block: this Lambda is never behind ReaderApi. It is invoked
+      # directly by SweepSchedule below, on its own IAM role, not API Gateway.
+
+  SweepSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeSweepFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt SweepFunction.Arn
+
+  SweepSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      # Always ENABLED — this is intentionally not the on/off switch. The switch
+      # is auto_translate.enabled in live config (see config.yaml), so flipping
+      # it from Settings is a plain config write. A disabled sweep still fires
+      # every 5 minutes and returns immediately after one DynamoDB read; see
+      # backend/sweep_handler.py for why that's the cheaper, simpler design
+      # than teaching the app to call scheduler:UpdateSchedule on every save.
+      State: ENABLED
+      ScheduleExpression: rate(5 minutes)
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      Target:
+        Arn: !GetAtt SweepFunction.Arn
+        RoleArn: !GetAtt SweepSchedulerRole.Arn
+        Input: '{}'
 
   ReaderUserPool:
     Type: AWS::Cognito::UserPool
@@ -108,8 +162,15 @@ Resources:
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email]
       SupportedIdentityProviders: [COGNITO]
-      CallbackURLs: [!Sub 'https://${ReaderDistribution.DomainName}/']
-      LogoutURLs: [!Sub 'https://${ReaderDistribution.DomainName}/']
+      # Placeholder, not the real callback: ReaderDistribution -> ReaderApi (as
+      # a CloudFront origin) -> ReaderApi's JWT authorizer -> this client would
+      # otherwise be a genuine three-resource cycle CloudFormation can't
+      # resolve. The deploy workflow's post-deploy step (frontend/config.js
+      # generation) patches this to the real SiteUrl with
+      # `aws cognito-idp update-user-pool-client` once the distribution
+      # domain actually exists.
+      CallbackURLs: [https://localhost/]
+      LogoutURLs: [https://localhost/]
 
   ReaderUserPoolDomain:
     Type: AWS::Cognito::UserPoolDomain
@@ -135,6 +196,11 @@ Resources:
         MaxTTL: 1
         MinTTL: 0
         ParametersInCacheKeyAndForwardedToOrigin:
+          # Both required by the CachePolicy schema — no default. DefaultTTL:0
+          # already makes this policy a near-passthrough; these only affect
+          # the cache key, not whether responses actually get cached.
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
           CookiesConfig: { CookieBehavior: none }
           HeadersConfig: { HeaderBehavior: whitelist, Headers: [Authorization] }
           QueryStringsConfig: { QueryStringBehavior: all }

@@ -25,6 +25,12 @@ stack neither configures nor permits an Amazon Bedrock model invocation.
    variables after stack creation. Generate the latter with `secrets.token_hex(32)`.
    The former is used exclusively by the DeepSeek Anthropic endpoint; never put
    either secret in `template.yaml`, `config.js`, GitHub variables, or logs.
+   `SweepFunction` (the optional background-translation sweep, off by default —
+   see `auto_translate` in `config.yaml`) needs `DEEPSEEK_API_KEY` too, the same
+   way and for the same reason as the other two Lambdas; it does not need
+   `INGEST_BEARER_TOKEN`, since EventBridge Scheduler invokes it directly, never
+   through an authenticated route. `template.yaml`'s `Globals` block only
+   reaches the variables it lists — a fresh function is a fresh manual step.
 
 ## First deployment
 

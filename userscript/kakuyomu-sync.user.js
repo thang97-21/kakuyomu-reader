@@ -47,8 +47,8 @@
   // ---- Backend API client -------------------------------------------------
   // Contract (mirrored in PLAN.md's "Backend API contract" section — keep both
   // in sync if either changes):
-  //   GET  /api/series                         -> { series: [{ id, platform, status, knownEpisodeIds: [] }] }
-  //   POST /api/series          { url }         -> { id, platform, status }              (bearer auth — the SPA's own calls ride on its SWA session instead, both accepted)
+  //   GET  /api/ingest/series/{id}              -> { tracked: bool, knownEpisodeIds: [] }  (bearer auth — GET /api/series is Cognito-only, the SPA's route, not this script's)
+  //   POST /api/ingest/series   { url }         -> { id, platform, status }              (bearer auth — distinct from the SPA's own /api/series, which needs its Cognito session instead)
   //   POST /api/series/{id}/metadata { titleRaw, authorRaw, synopsisRaw } -> { ok: true } (bearer auth)
   //   POST /api/episodes        { seriesId, episodeId, order, title, chapterRaw, publishedAt, rawText } -> { ok: true } (bearer auth)
   function apiRequest(method, path, body, useAuth) {
@@ -179,7 +179,13 @@
 
   function extractSeriesMetadata(doc) {
     // Landing-page selectors are structural because CSS-module suffixes are not stable APIs.
-    const title = doc.querySelector('h1 > a[href^="/works/"]') || doc.querySelector("#contentMain-header-workTitle");
+    // CONFIRMED against the real landing page (2026-08-24): the <a> sits inside
+    // a <span> inside the <h1>, not a direct child — a descendant combinator is
+    // required here. `h1 > a` silently matched nothing, which silently skipped
+    // the whole metadata push (guarded on titleRaw being non-empty), with zero
+    // console output — this is why "series never gets a translated title" had
+    // no error to go looking for.
+    const title = doc.querySelector('h1 a[href^="/works/"]') || doc.querySelector("#contentMain-header-workTitle");
     const author = doc.querySelector(".partialGiftWidgetActivityName a, #contentMain-header-author");
     // Confirmed in synopsis.xml under the visible "概要" section.
     const synopsis = doc.querySelector('[class*="CollapseTextWithKakuyomuLinks_collapseText"]');
@@ -304,7 +310,7 @@
       btn.disabled = true;
       btn.textContent = "Adding…";
       try {
-        await apiRequest("POST", "/api/series", { url: location.href.split("?")[0] }, true);
+        await apiRequest("POST", "/api/ingest/series", { url: location.href.split("?")[0] }, true);
         btn.textContent = "Tracked — reload to sync";
       } catch (e) {
         console.error("[kakuyomu-sync] add-series failed", e);
@@ -328,19 +334,18 @@
 
     injectTrackButton();
 
-    let seriesList;
+    let status;
     try {
-      seriesList = await apiRequest("GET", "/api/series", null, false);
+      status = await apiRequest("GET", `/api/ingest/series/${info.workId}`, null, true);
     } catch (e) {
       console.warn("[kakuyomu-sync] Could not reach backend to check tracked series.", e);
       return;
     }
-    const entry = (seriesList.series || []).find((s) => s.id === info.workId);
-    if (!entry) {
+    if (!status.tracked) {
       console.log("[kakuyomu-sync] This series isn't tracked yet — click 'Track in reader' or add it via the reader UI, then reload.");
       return;
     }
-    await syncSeries(info.workId, entry.knownEpisodeIds);
+    await syncSeries(info.workId, status.knownEpisodeIds);
   }
 
   main();

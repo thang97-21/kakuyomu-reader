@@ -208,8 +208,16 @@ class ReaderConversation:
     def commit(self, *, episode: dict[str, Any], prompt: str, text: str, usage: dict[str, int], caching: dict[str, Any]) -> None:
         if not self.enabled:
             return
+        # Replace, don't append, an existing turn for this episode — retranslate
+        # (force=True) re-commits an episode already represented in state.
+        # synchronize()'s change detection compares episode-ID sets only, so a
+        # content-only redo of an already-represented episode never trips a
+        # rebuild; blind append would then leave two contradictory turns for
+        # one episode permanently baked into every later episode's context.
+        episode_id = str(episode["episodeId"])
+        self.state["turns"] = [turn for turn in self.state["turns"] if str(turn.get("episodeId")) != episode_id]
         self.state["turns"].append({
-            "episodeId": str(episode["episodeId"]),
+            "episodeId": episode_id,
             "title": str(episode.get("title") or ""),
             "userPrompt": prompt if self.include_exact_jp_task else "",
             "assistantResponse": text,

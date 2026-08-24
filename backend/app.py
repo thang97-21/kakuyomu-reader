@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -69,21 +69,6 @@ def interactive_user(request: Request) -> str:
     return user_id
 
 
-def require_series_creator(
-    request: Request,
-    authorization: Annotated[str | None, Header()] = None,
-) -> None:
-    """Add-series is reachable from two untrusted-by-default callers: the logged-in
-    SPA (carries an API Gateway-verified Cognito JWT) and the userscript's injected
-    button on kakuyomu.jp (carries only the ingestion bearer token). Accept either;
-    reject a caller presenting neither, so the route isn't left open to anyone who
-    merely has the URL."""
-    expected = os.environ.get("INGEST_BEARER_TOKEN")
-    if expected and authorization and authorization.startswith("Bearer ") and secrets.compare_digest(authorization.removeprefix("Bearer "), expected):
-        return
-    interactive_user(request)
-
-
 class SeriesCreate(BaseModel):
     url: str
 class MetadataInput(BaseModel):
@@ -109,6 +94,17 @@ class CallConfigOverride(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=256, le=384000)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
     thinking: ThinkingOverride | None = None
+class AutoTranslateOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    # Upper-bounded at 5, matching the batch size this was actually designed and
+    # discussed against: worst case ~30s/episode against a 120s Lambda timeout
+    # leaves a batch that can time out mid-run at the high end. That's harmless
+    # (each episode's translation is saved before the next one starts, so a
+    # timeout just means fewer than batch_size land this invocation — the next
+    # scheduled run picks up where it left off) but there's no reason to let the
+    # knob invite a worse version of the same event.
+    batch_size: int | None = Field(default=None, ge=1, le=5)
 class ConfigOverride(BaseModel):
     """PATCH /api/config's allowlist. Deliberately excludes endpoint/api_key_env/
     http_timeout_seconds and either prompt path — those are deploy-time config,
@@ -117,6 +113,7 @@ class ConfigOverride(BaseModel):
     model: str | None = None
     episode_translation: CallConfigOverride | None = None
     metadata_translation: CallConfigOverride | None = None
+    auto_translate: AutoTranslateOverride | None = None
 
     @field_validator("model")
     @classmethod
@@ -179,9 +176,17 @@ def health(_: str = Depends(interactive_user)) -> dict[str, bool]:
 def list_series(_: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
     return {"series": store.list_series()}
 
-@app.post("/api/series")
-def add_series(body: SeriesCreate, _: None = Depends(require_series_creator), store: Storage = Depends(get_storage)) -> dict[str, Any]:
-    match = WORK_URL.fullmatch(body.url.strip())
+@app.get("/api/ingest/series/{series_id}")
+def ingest_series_status(series_id: str, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    """Bearer-only tracked-state check for the userscript's own use before it
+    walks a series' TOC. GET /api/series is Cognito-only via the /api/{proxy+}
+    catch-all — the userscript never has a session, only the bearer token, so
+    it needs a distinct route here exactly like the POST ingestion routes."""
+    series = store.get_series(series_id)
+    return {"tracked": series is not None, "knownEpisodeIds": series.get("knownEpisodeIds", []) if series else []}
+
+def _create_series(url: str, store: Storage) -> dict[str, Any]:
+    match = WORK_URL.fullmatch(url.strip())
     if not match:
         raise HTTPException(status_code=422, detail="Expected a canonical https://kakuyomu.jp/works/{id} URL")
     return store.add_series({
@@ -189,6 +194,20 @@ def add_series(body: SeriesCreate, _: None = Depends(require_series_creator), st
         "titleEn": "", "authorEn": "", "synopsisEn": "",
         "createdAt": datetime.now(UTC).isoformat(),
     })
+
+@app.post("/api/series")
+def add_series(body: SeriesCreate, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    """Signed-in SPA path. Reaches ReaderFunction via the /api/{proxy+} catch-all,
+    which carries the API Gateway-verified Cognito JWT interactive_user() needs."""
+    return _create_series(body.url, store)
+
+@app.post("/api/ingest/series")
+def ingest_series(body: SeriesCreate, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    """Userscript's '+ Track in reader' button. Bearer-only, same as every other
+    ingestion route — the old shared /api/series path could never actually give
+    this caller *or* the SPA a working auth check simultaneously, since API
+    Gateway's per-route Auth is all-or-nothing and this route had it off."""
+    return _create_series(body.url, store)
 
 @app.post("/api/series/{series_id}/metadata")
 def save_metadata(series_id: str, body: MetadataInput, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, bool]:
@@ -231,7 +250,11 @@ def list_episodes(series_id: str, _: str = Depends(interactive_user), store: Sto
     episodes = []
     for episode in store.list_episodes(series_id):
         full = store.get_episode(series_id, episode["episodeId"]) or {}
-        episodes.append({key: episode.get(key) for key in ("episodeId", "order", "title", "chapterRaw", "publishedAt")} | {"translated": bool(full.get("translatedText"))})
+        translated_text = full.get("translatedText")
+        row = {key: episode.get(key) for key in ("episodeId", "order", "chapterRaw", "publishedAt")}
+        row["title"] = _translated_title(translated_text, episode["title"]) if translated_text else episode["title"]
+        row["translated"] = bool(translated_text)
+        episodes.append(row)
     return {"episodes": episodes}
 
 @app.get("/api/episodes/{series_id}/{episode_id}")
@@ -242,11 +265,18 @@ def get_episode(series_id: str, episode_id: str, _: str = Depends(interactive_us
     return {"rawText": episode["rawText"], "translatedText": episode.get("translatedText")}
 
 @app.post("/api/episodes/{series_id}/{episode_id}/translate")
-def translate_episode(series_id: str, episode_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, str]:
+def translate_episode(series_id: str, episode_id: str, force: bool = Query(False), _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, str]:
+    return _translate_episode(series_id, episode_id, store, force=force)
+
+def _translate_episode(series_id: str, episode_id: str, store: Storage, *, force: bool = False) -> dict[str, str]:
+    """Shared by the interactive route above and the optional background sweep
+    (backend/sweep_handler.py) — same conversation/checkpoint machinery either
+    way, the only difference is who triggered it and whether they're waiting
+    on the HTTP response."""
     episode = store.get_episode(series_id, episode_id)
     if not episode:
         raise HTTPException(status_code=404, detail="Episode not found")
-    if episode.get("translatedText"):
+    if episode.get("translatedText") and not force:
         return {"translatedText": episode["translatedText"]}
     series = store.get_series(series_id)
     if not series:
@@ -374,6 +404,8 @@ def patch_config(body: ConfigOverride, _: str = Depends(interactive_user), store
         patch["episode_translation"] = body.episode_translation.model_dump(exclude_none=True)
     if body.metadata_translation is not None:
         patch["metadata_translation"] = body.metadata_translation.model_dump(exclude_none=True)
+    if body.auto_translate is not None:
+        patch["auto_translate"] = body.auto_translate.model_dump(exclude_none=True)
     merged_override = deep_merge(store.get_config() or {}, patch)
     store.set_config(merged_override)
     return effective_config(merged_override)

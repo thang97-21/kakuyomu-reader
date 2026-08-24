@@ -24,9 +24,17 @@ jobs:
           BUCKET=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='SiteBucket'].OutputValue" --output text)
           SITE=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text)
           CLIENT=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text)
+          POOL=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
           DOMAIN=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='CognitoDomain'].OutputValue" --output text)
           DIST=$(aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='DistributionId'].OutputValue" --output text)
           printf 'window.READER_CONFIG = { cognitoDomain: "%s", cognitoClientId: "%s", cognitoRedirectUri: "%s/" };\n' "$DOMAIN" "$CLIENT" "$SITE" > frontend/config.js
+          # template.yaml deploys the Cognito client with a https://localhost/
+          # placeholder callback to avoid a ReaderDistribution/ReaderApi/
+          # ReaderUserPoolClient circular dependency. Patch in the real
+          # CloudFront domain now that it actually exists.
+          aws cognito-idp update-user-pool-client --user-pool-id "$POOL" --client-id "$CLIENT" \
+            --allowed-o-auth-flows-user-pool-client --allowed-o-auth-flows code --allowed-o-auth-scopes openid email \
+            --supported-identity-providers COGNITO --callback-urls "$SITE/" --logout-urls "$SITE/" --no-generate-secret
           aws s3 sync frontend "s3://$BUCKET" --delete --exclude 'config.example.js'
           aws s3 cp frontend/config.js "s3://$BUCKET/config.js" --cache-control no-store --content-type application/javascript
           aws cloudfront create-invalidation --distribution-id "$DIST" --paths '/*'

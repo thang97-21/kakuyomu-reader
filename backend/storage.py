@@ -27,6 +27,8 @@ class Storage(ABC):
     @abstractmethod
     def save_translation(self, series_id: str, episode_id: str, text: str) -> None: ...
     @abstractmethod
+    def has_translation(self, series_id: str, episode_id: str) -> bool: ...
+    @abstractmethod
     def get_progress(self, user_id: str, series_id: str) -> dict[str, Any] | None: ...
     @abstractmethod
     def set_progress(self, user_id: str, series_id: str, episode_id: str) -> None: ...
@@ -87,6 +89,8 @@ class MemoryStorage(Storage):
         return dict(value) if value else None
     def save_translation(self, series_id: str, episode_id: str, text: str) -> None:
         self.episodes[(series_id, episode_id)]["translatedText"] = text
+    def has_translation(self, series_id: str, episode_id: str) -> bool:
+        return bool(self.episodes.get((series_id, episode_id), {}).get("translatedText"))
     def get_progress(self, user_id: str, series_id: str) -> dict[str, Any] | None:
         return self.progress.get((user_id, series_id))
     def set_progress(self, user_id: str, series_id: str, episode_id: str) -> None:
@@ -175,6 +179,21 @@ class AWSStorage(Storage):
         return data
     def save_translation(self, series_id: str, episode_id: str, text: str) -> None:
         self.s3.put_object(Bucket=self.bucket, Key=self._blob_name(series_id, episode_id, "translated"), Body=text.encode("utf-8"), ContentType="text/markdown; charset=utf-8")
+    def has_translation(self, series_id: str, episode_id: str) -> bool:
+        # head_object, not get_episode: the sweep calls this once per untranslated
+        # candidate on every scheduled run, forever. Pulling the full rawText/
+        # translatedText bodies just to check a flag is fine for a one-shot page
+        # view (list_episodes already does that); it is not fine to repeat every
+        # five minutes for the same already-translated prefix of a 100+ episode
+        # backlog. A HEAD costs a round trip, never a body transfer.
+        from botocore.exceptions import ClientError
+        try:
+            self.s3.head_object(Bucket=self.bucket, Key=self._blob_name(series_id, episode_id, "translated"))
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+                return False
+            raise
     def get_progress(self, user_id: str, series_id: str) -> dict[str, Any] | None:
         item = self.table.get_item(Key={"PK": f"USER#{user_id}", "SK": f"PROGRESS#{series_id}"}).get("Item"); return self._payload(item) if item else None
     def set_progress(self, user_id: str, series_id: str, episode_id: str) -> None:

@@ -68,6 +68,19 @@ episode_translation:
     enabled: true
     budget_tokens: 16000
 
+# Off by default: the app's baseline economics are "pay only for what you
+# actually click to read." When enabled, a Scheduler-driven Lambda sweep
+# (backend/sweep_handler.py) translates a small bounded batch of untranslated
+# episodes per run, oldest-first per series, so a large sync backlog clears in
+# the background instead of on next-click. The schedule itself always fires
+# every 5 minutes regardless of this flag — flipping the flag is a plain
+# config write, not a scheduler:UpdateSchedule call — so a disabled sweep is
+# just a fast no-op, not an absent one. Live-editable via the Settings screen,
+# same as the translation call knobs above.
+auto_translate:
+  enabled: false
+  batch_size: 3          # episodes per invocation, oldest-untranslated-first, across all tracked series
+
 # This is deliberately deploy-time-only and absent from the Settings API.
 # On a developer machine it resolves to ./THINKING; in Lambda it resolves to
 # /tmp/THINKING, which disappears when the execution environment is recycled.
