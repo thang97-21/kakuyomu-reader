@@ -32,9 +32,18 @@ jobs:
           # placeholder callback to avoid a ReaderDistribution/ReaderApi/
           # ReaderUserPoolClient circular dependency. Patch in the real
           # CloudFront domain now that it actually exists.
+          # update-user-pool-client has no --generate-secret/--no-generate-secret
+          # flag at all (that only exists on create-user-pool-client) — this line
+          # used to pass one anyway, which aws-cli rejects at arg-parsing time.
+          # GitHub Actions runs `run:` steps under `bash -e`, so every deploy
+          # reaching this step failed here, silently as far as the rest of the
+          # pipeline was concerned (the SPA still shipped; only the Cognito
+          # callback URL patch never landed). Caught by diffing the live
+          # describe-user-pool-client output against this exact call, by hand,
+          # during a session that needed the URL patch to actually work.
           aws cognito-idp update-user-pool-client --user-pool-id "$POOL" --client-id "$CLIENT" \
             --allowed-o-auth-flows-user-pool-client --allowed-o-auth-flows code --allowed-o-auth-scopes openid email \
-            --supported-identity-providers COGNITO --callback-urls "$SITE/" --logout-urls "$SITE/" --no-generate-secret
+            --supported-identity-providers COGNITO --callback-urls "$SITE/" --logout-urls "$SITE/"
           aws s3 sync frontend "s3://$BUCKET" --delete --exclude 'config.example.js'
           aws s3 cp frontend/config.js "s3://$BUCKET/config.js" --cache-control no-store --content-type application/javascript
           aws cloudfront create-invalidation --distribution-id "$DIST" --paths '/*'
