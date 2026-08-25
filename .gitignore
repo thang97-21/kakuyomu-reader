@@ -13,3 +13,9 @@ deepseek-live-smoke.json
 frontend/node_modules/
 frontend/dist/
 dev/
+
+# OS/editor cruft — never load-bearing, never worth a diff.
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
