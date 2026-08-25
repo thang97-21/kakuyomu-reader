@@ -20,21 +20,22 @@ def numeric_order_key(value: Any) -> tuple[int, str]:
         return (int(match.group()) if match else 2**31 - 1), text
 
 
-# Which marker denotes an item's *own* position, keyed by what's being
-# sorted. An episode titled "第一部　あとがき" (Chapter 1 Afterword) mentions
-# chapter 1 but isn't episode 1 — matching 部/章 against an *episode's* title
-# used to tie it with the real episode 1 on semantic number (both parsed to
-# 1) and lose the id-string tiebreak, sorting the afterword before the whole
-# chapter it actually closes out instead of after it. Episodes only take a
-# semantic override from their own 話 marker; chapters (which are never
-# episode-numbered) keep matching 部/章.
-_MARKERS = {"episode": (r"話", r"episode"), "chapter": (r"部章", r"chapter|part")}
+# Episode titles carry their own semantic number (第N話) that stays correct
+# even when raw ingestion order goes stale — Kakuyomu insertions between
+# syncs shift `order` for everything ingested afterward, but a printed
+# episode number never moves. An episode's title can also merely *reference*
+# a chapter/part number without being that chapter (an afterword titled
+# "第一部　あとがき" — Chapter 1 Afterword — mentions chapter 1 but isn't
+# episode 1); matching 部/章 there used to tie it with the real episode 1 on
+# semantic number and lose the id-string tiebreak, sorting the afterword
+# before the chapter it actually closes out. So only 話 counts here.
+_EPISODE_MARKERS = (r"話", r"episode")
 
 
-def _source_number(item: dict[str, Any], kind: str = "episode") -> int | None:
-    """Prefer the semantic number in source titles over stale ingestion
-    order — but only the marker that actually denotes this item's own kind."""
-    native, english = _MARKERS[kind]
+def _source_number(item: dict[str, Any]) -> int | None:
+    """Prefer an episode's own semantic number in its title over stale
+    ingestion order — see the module-level note on why staleness happens."""
+    native, english = _EPISODE_MARKERS
     text = " ".join(str(item.get(key) or "") for key in ("titleRaw", "title", "chapterId"))
     match = re.search(rf"第\s*([0-9〇一二三四五六七八九十百千]+)\s*[{native}]", text)
     if match:
@@ -55,11 +56,14 @@ def _source_number(item: dict[str, Any], kind: str = "episode") -> int | None:
     return int(match.group(1)) if match else None
 
 
-def sort_numbered(items: Iterable[dict[str, Any]], kind: str = "episode") -> list[dict[str, Any]]:
-    """Return a copy sorted by order, then the stable source identifier."""
+def sort_numbered(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return episodes sorted by semantic episode number, then stale-order
+    fallback, then the stable source identifier. Episodes only — chapters
+    are ordered separately in normalize_series_index, straight off
+    Kakuyomu's own scrape order rather than a reconstructed guess."""
     rows = [dict(item) for item in items]
     return sorted(rows, key=lambda item: (
-        (0, _source_number(item, kind)) if _source_number(item, kind) is not None else (1, numeric_order_key(item.get("order"))),
+        (0, _source_number(item)) if _source_number(item) is not None else (1, numeric_order_key(item.get("order"))),
         str(item.get("episodeId") or item.get("chapterId") or item.get("titleRaw") or ""),
     ))
 
@@ -72,10 +76,23 @@ def normalize_series_index(series: dict[str, Any], episodes: Iterable[dict[str, 
     accumulate duplicate chapter entries.
     """
     result = dict(series)
-    ordered = sort_numbered(episodes)
+    episode_rows = [dict(episode) for episode in episodes]
+    ordered = sort_numbered(episode_rows)
     result["knownEpisodeIds"] = [episode["episodeId"] for episode in ordered]
+
+    # Chapter grouping and chapter order both come straight off Kakuyomu's
+    # own raw scrape order (kakuyomu_scraper.py's discover_series assigns
+    # "order" by walking tableOfContentsV2 chapter by chapter, episode by
+    # episode — that walk *is* Kakuyomu's true TOC sequence). This used to
+    # group off the semantically-resorted episode list above instead, then
+    # re-derive chapter order by regex-parsing "第N部/章" back out of the
+    # formatted title — two layers of reconstruction on data whose real
+    # order was sitting right there, and a chapter with no clean 部/章
+    # marker (a named arc, a prologue) had no way to recover its true
+    # position at all. Grouping off raw order needs no such reconstruction:
+    # dict insertion order already *is* Kakuyomu's chapter sequence.
     chapters: dict[str, dict[str, Any]] = {}
-    for episode in ordered:
+    for episode in sorted(episode_rows, key=lambda item: numeric_order_key(item.get("order"))):
         raw = episode.get("chapterRaw")
         if not raw:
             continue
@@ -94,5 +111,5 @@ def normalize_series_index(series: dict[str, Any], episodes: Iterable[dict[str, 
             "episodeIds": [],
         })
         chapter["episodeIds"].append(episode["episodeId"])
-    result["chapters"] = sort_numbered(chapters.values(), kind="chapter") or None
+    result["chapters"] = list(chapters.values()) or None
     return result

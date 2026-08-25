@@ -83,6 +83,15 @@ def _refresh_publication_if_changed(series_id: str, discovered: dict[str, Any], 
         logger.warning("Publication discovery failed for series %s — skipping this run.", series_id)
         return
 
+    # A print release sharing its web novel's exact raw title (byte for
+    # byte) is the same work under the same name — reuse the already-curated
+    # canon titleEn directly rather than letting a second, independent
+    # DeepSeek call for the book jacket drift from it. A book retitled for
+    # print (a spin-off, an anthology, a renamed edition) gets its own
+    # translation instead, via the on-demand publication/translate route.
+    if publication.get("titleRaw") == series.get("titleRaw"):
+        publication["titleEn"] = series.get("titleEn")
+
     earliest = find_earliest_volume(publication)
     if earliest is not None:
         try:

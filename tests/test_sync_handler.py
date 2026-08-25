@@ -57,12 +57,12 @@ def next_data_landing_html(work_id: str, title: str, author: str, synopsis: str,
     return f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(next_data)}</script>'
 
 
-def next_data_publication_html(isbn: str = "9784041177457") -> str:
+def next_data_publication_html(isbn: str = "9784041177457", title: str = "Book Title") -> str:
     ref = "MediaFranchisedWorkNovelV2:test"
     apollo: dict = {
         "ROOT_QUERY": {f'mediaFranchisedWorkV2({{"slug":"{isbn}"}})': {"__ref": ref}},
         ref: {
-            "title": "Book Title",
+            "title": title,
             "slug": isbn,
             "isbn": isbn,
             "catchphrase": "Book hook",
@@ -282,6 +282,38 @@ class SyncHandlerTests(unittest.TestCase):
         self.assertEqual(publication["isbn"], "9784041177457")
         self.assertEqual(publication["url"], book_url)
         self.assertEqual(fetch_mock.call_count, 2)
+
+    def test_publication_title_reuses_canon_when_it_byte_matches_the_web_novel(self) -> None:
+        book_url = "https://kakuyomu.jp/publication/entry/9784041177457"
+        self.store.series["999"].update({"titleRaw": "同じタイトル", "titleEn": "Curated Canon Title"})
+        landing = next_data_landing_html(
+            "999", "同じタイトル", "Author Name", "A synopsis.", [],
+            has_publication=True, book_information_url=book_url,
+        )
+        with patch("backend.sync_handler.fetch", side_effect={
+            "https://kakuyomu.jp/works/999": landing,
+            book_url: next_data_publication_html(title="同じタイトル"),
+        }.get):
+            sync_handler.handler({}, None)
+
+        publication = self.store.get_series("999")["publication"]
+        self.assertEqual(publication["titleEn"], "Curated Canon Title")
+
+    def test_publication_title_left_unset_when_it_differs_from_the_web_novel(self) -> None:
+        book_url = "https://kakuyomu.jp/publication/entry/9784041177457"
+        self.store.series["999"].update({"titleRaw": "ウェブ小説のタイトル", "titleEn": "Curated Canon Title"})
+        landing = next_data_landing_html(
+            "999", "ウェブ小説のタイトル", "Author Name", "A synopsis.", [],
+            has_publication=True, book_information_url=book_url,
+        )
+        with patch("backend.sync_handler.fetch", side_effect={
+            "https://kakuyomu.jp/works/999": landing,
+            book_url: next_data_publication_html(title="別冊アンソロジー版タイトル"),
+        }.get):
+            sync_handler.handler({}, None)
+
+        publication = self.store.get_series("999")["publication"]
+        self.assertIsNone(publication["titleEn"])
 
     def test_unchanged_publication_never_refetches_the_publication_page(self) -> None:
         book_url = "https://kakuyomu.jp/publication/entry/9784041177457"

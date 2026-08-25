@@ -44,10 +44,10 @@ export function publicationCard(seriesId, publication, {compact = false} = {}) {
 
   return `<div class="publication-card">
     <div class="publication-cover-frame" style="background:${esc(publication.coverBackgroundColor || 'transparent')}">
-      <img class="publication-cover" src="${esc(publication.coverImageUrl)}" alt="${esc(publication.titleRaw)}">
+      <img class="publication-cover" src="${esc(publication.coverImageUrl)}" alt="${esc(publication.titleEn || publication.titleRaw)}">
     </div>
     <div class="publication-details">
-      <h3>${esc(publication.titleRaw)}</h3>
+      <h3>${esc(publication.titleEn || publication.titleRaw)}</h3>
       <p class="muted">${esc(publication.labelEn || publication.label)} · ${esc(publication.priceTag)}</p>
       <p class="muted">${esc(formatKakuyomuTime(publication.releasedAt) || '')}${volumeRange}</p>
       ${volumeStrip}

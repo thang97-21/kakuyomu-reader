@@ -308,6 +308,7 @@ def discover_publication(html: str) -> dict[str, Any] | None:
             "coverBackgroundColor": work.get("coverBackgroundColor"),
             "catchphraseRaw": work.get("catchphrase"),
             "introductionRaw": work.get("introduction"),
+            "titleEn": None,
             "catchphraseEn": None,
             "introductionEn": None,
             "authors": authors,

@@ -2,15 +2,26 @@ import * as api from '../api.js';
 import {seriesList, episodeList, sortByNumericOrder, invalidateSeries, invalidateEpisodes} from '../cache.js';
 import {app, esc, on, download, formatKakuyomuTime} from '../ui/dom.js';
 import {chrome, wireChrome} from '../ui/chrome.js';
-import {iconArrowLeft, iconArrowRight, iconExternal} from '../ui/icons.js';
+import {iconArrowLeft, iconArrowRight, iconExternal, iconClose} from '../ui/icons.js';
 import {skeletonCards} from '../ui/skeleton.js';
 import {publicationCard} from '../ui/publication-card.js';
+
+// Mirrors reader.js's editorDialog — same <dialog>+<form> shape, three plain
+// fields instead of one Markdown textarea. Values are filled in when the
+// dialog opens, not baked in here, so a stale render never shows through.
+function metadataEditorDialog() {
+  return `<dialog class="editor-dialog" id="metadata-editor-dialog" aria-labelledby="metadata-editor-title"><div class="editor-shell"><div class="editor-header"><strong id="metadata-editor-title">Edit metadata</strong><form method="dialog"><button class="secondary" aria-label="Close editor">${iconClose()}</button></form></div><form id="metadata-editor-form"><label for="metadata-title-input">Title</label><input id="metadata-title-input" required maxlength="1000"><label for="metadata-author-input">Author</label><input id="metadata-author-input" maxlength="1000"><label for="metadata-synopsis-input">Synopsis</label><textarea id="metadata-synopsis-input" rows="8" spellcheck="false"></textarea><p id="metadata-editor-error" class="error hidden"></p><div class="toolbar editor-actions"><button class="secondary" type="button" id="metadata-editor-cancel">Cancel</button><button type="submit" id="metadata-editor-save">Save changes</button></div></form></div></dialog>`;
+}
 
 function chapterCards(seriesId, chapters) {
   // chapter.title is the deterministic 第N部/第N章 -> "Chapter N" conversion
   // (backend/title_format.py, applied in storage.py) — chapter.titleRaw is
   // the untouched scraped text, kept on the object but not shown here.
-  return sortByNumericOrder(chapters, 'chapter').map(chapter => `<a class="card" href="#/series/${encodeURIComponent(seriesId)}/${encodeURIComponent(chapter.chapterId)}"><h2>${esc(chapter.title || chapter.titleRaw)}</h2><span class="badge">${chapter.episodeIds.length} episodes</span></a>`).join('');
+  // The API already returns chapters in Kakuyomu's own true TOC order
+  // (backend/normalization.py groups off raw scrape order, not a
+  // regex-reconstructed guess) — trust it rather than re-deriving an order
+  // client-side from titles that may not even carry a parseable number.
+  return chapters.map(chapter => `<a class="card" href="#/series/${encodeURIComponent(seriesId)}/${encodeURIComponent(chapter.chapterId)}"><h2>${esc(chapter.title || chapter.titleRaw)}</h2><span class="badge">${chapter.episodeIds.length} episodes</span></a>`).join('');
 }
 
 function episodeRows(seriesId, episodes) {
@@ -66,7 +77,7 @@ export async function seriesPage(seriesId, chapterId) {
     ? `<button class="secondary" id="translate-remaining">Translate remaining ${untranslatedCount}</button>`
     : '';
 
-  app.innerHTML = `${chrome()}<a href="#/">${iconArrowLeft()} Library</a><h1>${esc(item.titleEn || 'Waiting for metadata')}</h1><p>${esc(item.authorEn)}<br>${esc(item.synopsisEn)}</p>${telemetry}${syncTelemetry}${publicationBlock}${status}<p id="series-error" class="error hidden"></p><div class="toolbar">${continueLink}<button id="export">Download translated</button>${translateRemainingButton}<button class="secondary" id="sync-now">Sync now</button><button class="secondary" id="refresh-metadata">Refresh metadata</button>${original}</div>${body}`;
+  app.innerHTML = `${chrome()}<a href="#/">${iconArrowLeft()} Library</a><h1>${esc(item.titleEn || 'Waiting for metadata')}</h1><p>${esc(item.authorEn)}<br>${esc(item.synopsisEn)}</p>${telemetry}${syncTelemetry}${publicationBlock}${status}<p id="series-error" class="error hidden"></p><div class="toolbar">${continueLink}<button id="export">Download translated</button>${translateRemainingButton}<button class="secondary" id="sync-now">Sync now</button><button class="secondary" id="refresh-metadata">Refresh metadata</button><button class="secondary" id="edit-metadata">Edit metadata</button>${original}</div>${body}${metadataEditorDialog()}`;
   wireChrome();
 
   on('#export', 'click', async () => {
@@ -112,6 +123,51 @@ export async function seriesPage(seriesId, chapterId) {
       button.disabled = false;
       button.textContent = 'Refresh metadata';
       showError(error.message);
+    }
+  });
+
+  const metadataEditor = document.querySelector('#metadata-editor-dialog');
+  metadataEditor?.addEventListener('click', event => {
+    if (event.target === metadataEditor) metadataEditor.close();
+  });
+  on('#edit-metadata', 'click', () => {
+    const titleInput = document.querySelector('#metadata-title-input');
+    const authorInput = document.querySelector('#metadata-author-input');
+    const synopsisInput = document.querySelector('#metadata-synopsis-input');
+    const error = document.querySelector('#metadata-editor-error');
+    if (!metadataEditor || !titleInput) return;
+    titleInput.value = item.titleEn || '';
+    authorInput.value = item.authorEn || '';
+    synopsisInput.value = item.synopsisEn || '';
+    error?.classList.add('hidden');
+    metadataEditor.showModal();
+    titleInput.focus();
+  });
+  on('#metadata-editor-cancel', 'click', () => metadataEditor?.close());
+  on('#metadata-editor-form', 'submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const titleEn = String(form.querySelector('#metadata-title-input').value || '').trim();
+    const authorEn = String(form.querySelector('#metadata-author-input').value || '');
+    const synopsisEn = String(form.querySelector('#metadata-synopsis-input').value || '');
+    const save = form.querySelector('#metadata-editor-save');
+    const error = form.querySelector('#metadata-editor-error');
+    if (!titleEn) {
+      error.textContent = 'Title cannot be empty.';
+      error.classList.remove('hidden');
+      return;
+    }
+    save.disabled = true;
+    error.classList.add('hidden');
+    try {
+      await api.editMetadata(seriesId, {titleEn, authorEn, synopsisEn});
+      invalidateSeries();
+      metadataEditor?.close();
+      await seriesPage(seriesId, chapterId);
+    } catch (err) {
+      save.disabled = false;
+      error.textContent = err.message;
+      error.classList.remove('hidden');
     }
   });
 

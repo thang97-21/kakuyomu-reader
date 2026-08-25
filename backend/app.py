@@ -87,6 +87,10 @@ class MetadataInput(BaseModel):
     titleRaw: str = Field(min_length=1, max_length=1000)
     authorRaw: str = Field(default="", max_length=1000)
     synopsisRaw: str = Field(default="", max_length=20000)
+class MetadataEdit(BaseModel):
+    titleEn: str = Field(min_length=1, max_length=1000)
+    authorEn: str = Field(default="", max_length=1000)
+    synopsisEn: str = Field(default="", max_length=20000)
 class EpisodeInput(BaseModel):
     seriesId: str
     episodeId: str
@@ -343,6 +347,22 @@ def refresh_metadata(series_id: str, _: str = Depends(interactive_user), store: 
         raise HTTPException(status_code=502, detail="Kakuyomu returned empty series metadata")
     return _save_metadata(series_id, discovered["titleRaw"], discovered["authorRaw"], discovered["synopsisRaw"], store)
 
+@app.patch("/api/series/{series_id}/metadata")
+def edit_metadata(series_id: str, body: MetadataEdit, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    """Manual override, no DeepSeek call — same shape as edit_translation's
+    hand-correction of an episode. A third path alongside the automatic
+    first-sync translation and the /metadata/refresh re-scrape-and-retranslate
+    button: when neither produced the right English text, fix it directly."""
+    if not store.get_series(series_id):
+        raise HTTPException(status_code=404, detail="Series not found")
+    store.update_series_metadata(series_id, {
+        "titleEn": body.titleEn,
+        "authorEn": body.authorEn,
+        "synopsisEn": body.synopsisEn,
+        "updatedAt": datetime.now(UTC).isoformat(),
+    })
+    return {"ok": True}
+
 @app.post("/api/series/{series_id}/publication/translate")
 def translate_publication(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
     return _save_publication_translation(series_id, store)
@@ -357,7 +377,15 @@ def _save_publication_translation(series_id: str, store: Storage) -> dict[str, b
 
     config = effective_config(store.get_config())
     call_config = config["metadata_translation"]
-    prompt = f"<book_publication>\n<catchphrase>{publication['catchphraseRaw']}</catchphrase>\n<introduction>{publication['introductionRaw']}</introduction>\n</book_publication>"
+    # titleEn is already set here whenever sync_handler.py's byte-for-byte
+    # comparison found the book's raw title identical to the web novel's own
+    # — in that case it's the reused canon titleEn, not a gap, and asking
+    # DeepSeek to re-derive it would risk a rendering that quietly drifts
+    # from the series' actual canonical title. Only ask for a title when this
+    # book was never eligible for that reuse in the first place.
+    needs_title = not publication.get("titleEn")
+    title_field = f"<title>{publication['titleRaw']}</title>\n" if needs_title else ""
+    prompt = f"<book_publication>\n{title_field}<catchphrase>{publication['catchphraseRaw']}</catchphrase>\n<introduction>{publication['introductionRaw']}</introduction>\n</book_publication>"
     try:
         result = json.loads(translator(config["deepseek"]).translate(
             PUBLICATION_PROMPT, prompt,
@@ -367,8 +395,11 @@ def _save_publication_translation(series_id: str, store: Storage) -> dict[str, b
         ))
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=502, detail="Publication translator returned invalid JSON") from exc
-    if not isinstance(result, dict) or not all(isinstance(result.get(key), str) for key in ("catchphraseEn", "introductionEn")):
+    expected_keys = ("titleEn", "catchphraseEn", "introductionEn") if needs_title else ("catchphraseEn", "introductionEn")
+    if not isinstance(result, dict) or not all(isinstance(result.get(key), str) for key in expected_keys):
         raise HTTPException(status_code=502, detail="Publication translator returned an invalid shape")
+    if not needs_title:
+        result.pop("titleEn", None)  # never overwrite a reused canon title
     store.update_series_publication(series_id, {**publication, **result, "updatedAt": datetime.now(UTC).isoformat()})
     return {"ok": True}
 

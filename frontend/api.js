@@ -43,5 +43,7 @@ export const syncSeriesNow = seriesId => json(`/series/${seriesId}/sync`, {metho
 export const translateRemaining = seriesId => json(`/series/${seriesId}/translate-remaining`, {method: 'POST'});
 export const translatePublication = seriesId => json(`/series/${seriesId}/publication/translate`, {method: 'POST'});
 export const refreshMetadata = seriesId => json(`/series/${seriesId}/metadata/refresh`, {method: 'POST'});
+export const editMetadata = (seriesId, {titleEn, authorEn, synopsisEn}) =>
+  json(`/series/${seriesId}/metadata`, {method: 'PATCH', body: JSON.stringify({titleEn, authorEn, synopsisEn})});
 
 export {request};

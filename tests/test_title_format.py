@@ -39,6 +39,19 @@ class NormalizationTests(unittest.TestCase):
         ])
         self.assertEqual(result["knownEpisodeIds"], ["b", "a"])
 
+    def test_chapters_order_off_raw_scrape_position_not_a_parsed_number(self) -> None:
+        # A chapter with no 部/章 marker at all (a named arc, a prologue) has
+        # nothing to regex-parse — it must still land in Kakuyomu's true TOC
+        # position instead of drifting to wherever a title-parse fallback puts it.
+        result = normalize_series_index({"id": "series"}, [
+            {"episodeId": "p1", "order": 1, "title": "Prologue text", "chapterRaw": "プロローグ"},
+            {"episodeId": "a1", "order": 2, "title": "第1話", "chapterRaw": "第一章"},
+            {"episodeId": "a2", "order": 3, "title": "第2話", "chapterRaw": "第一章"},
+            {"episodeId": "e1", "order": 4, "title": "Epilogue text", "chapterRaw": "エピローグ"},
+        ])
+        self.assertEqual([chapter["chapterId"] for chapter in result["chapters"]], ["プロローグ", "Chapter 1", "エピローグ"])
+        self.assertEqual(result["chapters"][1]["episodeIds"], ["a1", "a2"])
+
     def test_chapter_afterword_sorts_after_its_chapter_not_before(self) -> None:
         # "第一部　あとがき" (Chapter 1 Afterword) mentions chapter 1 but is not
         # itself episode 1 — matching 部 against an episode's own title used to

@@ -53,7 +53,10 @@ class GetEpisodeTitleTests(unittest.TestCase):
 class _FakeTranslator:
     def translate(self, system, prompt, *, max_output_tokens, top_p, thinking):
         if "<book_publication>" in prompt:
-            return json.dumps({"catchphraseEn": "A translated hook", "introductionEn": "A translated blurb."})
+            result = {"catchphraseEn": "A translated hook", "introductionEn": "A translated blurb."}
+            if "<title>" in prompt:
+                result["titleEn"] = "Translated Book Title"
+            return json.dumps(result)
         return json.dumps({"titleEn": "T", "authorEn": "A", "synopsisEn": "S"})
 
 
@@ -165,6 +168,45 @@ class RefreshMetadataTests(unittest.TestCase):
         self.assertEqual(excinfo.exception.status_code, 502)
 
 
+class EditMetadataTests(unittest.TestCase):
+    """PATCH /api/series/{id}/metadata — the manual, no-DeepSeek-call override.
+    Mirrors edit_translation's hand-correction pattern for episode text."""
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "999", "status": "pending", "titleEn": "", "authorEn": "", "synopsisEn": ""})
+
+    def test_404s_for_an_untracked_series(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.edit_metadata("nope", reader_app.MetadataEdit(titleEn="X"), _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_saves_the_edited_fields_verbatim_with_no_translator_call(self) -> None:
+        def poison(*args, **kwargs):
+            raise AssertionError("a manual metadata edit must never call the translator")
+        with patch.object(reader_app, "translator", poison):
+            result = reader_app.edit_metadata(
+                "999",
+                reader_app.MetadataEdit(titleEn="Hand-Fixed Title", authorEn="Hand-Fixed Author", synopsisEn="Hand-fixed synopsis."),
+                _="reader-1", store=self.store,
+            )
+        self.assertEqual(result, {"ok": True})
+        series = self.store.get_series("999")
+        self.assertEqual(series["titleEn"], "Hand-Fixed Title")
+        self.assertEqual(series["authorEn"], "Hand-Fixed Author")
+        self.assertEqual(series["synopsisEn"], "Hand-fixed synopsis.")
+
+    def test_marks_a_still_pending_series_active(self) -> None:
+        # A manual edit is just as much "this series has real metadata now"
+        # as an automatic first-sync translation would have been.
+        reader_app.edit_metadata("999", reader_app.MetadataEdit(titleEn="Hand-Fixed Title"), _="reader-1", store=self.store)
+        self.assertEqual(self.store.get_series("999")["status"], "active")
+
+    def test_does_not_touch_the_raw_scraped_fields(self) -> None:
+        self.store.series["999"]["titleRaw"] = "元のタイトル"
+        reader_app.edit_metadata("999", reader_app.MetadataEdit(titleEn="Hand-Fixed Title"), _="reader-1", store=self.store)
+        self.assertEqual(self.store.get_series("999")["titleRaw"], "元のタイトル")
+
+
 class PublicationTranslationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.store = MemoryStorage()
@@ -173,13 +215,16 @@ class PublicationTranslationTests(unittest.TestCase):
         self._translator_patch.start()
         self.addCleanup(self._translator_patch.stop)
 
-    def _publication(self) -> dict:
+    def _publication(self, **overrides) -> dict:
         return {
             "isbn": "9784041177457",
+            "titleRaw": "本のタイトル",
             "catchphraseRaw": "本のフック",
             "introductionRaw": "本の紹介文",
+            "titleEn": None,
             "catchphraseEn": None,
             "introductionEn": None,
+            **overrides,
         }
 
     def test_404s_for_an_untracked_series(self) -> None:
@@ -200,6 +245,22 @@ class PublicationTranslationTests(unittest.TestCase):
         self.assertEqual(publication["catchphraseEn"], "A translated hook")
         self.assertEqual(publication["introductionEn"], "A translated blurb.")
         self.assertTrue(publication["updatedAt"])
+
+    def test_translates_title_too_when_it_was_never_reused_from_canon(self) -> None:
+        self.store.series["series"]["publication"] = self._publication(titleEn=None)
+        reader_app.translate_publication("series", _="reader-1", store=self.store)
+        publication = self.store.get_series("series")["publication"]
+        self.assertEqual(publication["titleEn"], "Translated Book Title")
+
+    def test_never_overwrites_a_title_already_reused_from_canon(self) -> None:
+        # sync_handler.py sets titleEn directly (no DeepSeek call) whenever the
+        # book's raw title byte-matches the web novel's own — clicking
+        # "Translate blurb" afterward must not let an independent retranslation
+        # quietly drift away from that reused canon title.
+        self.store.series["series"]["publication"] = self._publication(titleEn="I Got Involved with the Girl...")
+        reader_app.translate_publication("series", _="reader-1", store=self.store)
+        publication = self.store.get_series("series")["publication"]
+        self.assertEqual(publication["titleEn"], "I Got Involved with the Girl...")
 
     def test_malformed_translation_json_returns_502(self) -> None:
         self.store.series["series"]["publication"] = self._publication()

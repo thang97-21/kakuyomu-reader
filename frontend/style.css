@@ -312,8 +312,15 @@ body[data-justify="on"] .reader p {
 .editor-shell { display: flex; flex-direction: column; max-height: min(86vh, 52rem); }
 .editor-header { display: flex; align-items: center; justify-content: space-between; padding: .75rem .85rem; border-bottom: 1px solid var(--line); }
 .editor-header form { margin: 0; }
-.editor-dialog form#editor-form { display: flex; flex-direction: column; gap: .75rem; padding: .85rem; overflow: auto; }
+.editor-dialog form#editor-form, .editor-dialog form#metadata-editor-form { display: flex; flex-direction: column; gap: .75rem; padding: .85rem; overflow: auto; }
 .editor-dialog textarea { width: 100%; min-width: 0; box-sizing: border-box; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; line-height: 1.5; }
+.editor-dialog #metadata-synopsis-input { min-height: 10rem; font-family: inherit; }
+.editor-dialog label { font-size: .85rem; color: var(--muted); margin-bottom: -.4rem; }
+.editor-dialog input[type="text"], .editor-dialog input:not([type]) {
+  width: 100%; min-width: 0; box-sizing: border-box; padding: .5rem .6rem;
+  font: inherit; color: var(--ink); background: var(--paper);
+  border: 1px solid var(--line); border-radius: .4rem;
+}
 .editor-actions { justify-content: flex-end; }
 
 /* Reading mode: leave room for the bar, and let the furniture get out of the
@@ -396,7 +403,7 @@ legend { padding: 0 .4rem; color: var(--muted); font-size: .85rem; }
   .episode-picker-item { grid-template-columns: 2rem 1fr; gap: .5rem; padding: .6rem .7rem; font-size: 14px; }
   .editor-dialog { width: calc(100vw - 1.5rem); max-height: 86vh; }
   .editor-shell { max-height: 86vh; }
-  .editor-dialog textarea { min-height: 55vh; }
+  .editor-dialog #editor-text { min-height: 55vh; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -17,32 +17,29 @@ function numericKey(value) {
   return match ? Number(match[0]) : Number.POSITIVE_INFINITY;
 }
 
-// Only match a marker that denotes the item's *own* position, never a
-// reference it merely makes to something else. An episode titled "第一部
-// あとがき" (Chapter 1 Afterword) mentions chapter 1 but isn't episode 1 —
-// matching 部/章 (or, post-translation, the English "Chapter"/"Part"
-// keywords) there used to tie it with the real episode 1 on semantic number
-// and lose the id-string tiebreak, sorting the afterword first instead of
-// last. Episodes only get a semantic override from their own 話 marker;
-// Kakuyomu's actual scrape order (item.order) is trusted otherwise — that's
-// the real "Kakuyomu's own sorting" for anything that isn't itself numbered.
-const MARKERS = {episode: [/第\s*(\d+)\s*話/, /\bepisode\s*(\d+)\b/i], chapter: [/第\s*(\d+)\s*[部章]/, /\b(?:chapter|part)\s*(\d+)\b/i]};
+// Only match the episode's own 話 marker, never a chapter/part reference it
+// merely makes (an episode titled "第一部　あとがき" — Chapter 1 Afterword —
+// mentions chapter 1 but isn't episode 1). Matching 部/章 here used to tie it
+// with the real episode 1 on semantic number and lose the id-string
+// tiebreak, sorting the afterword first instead of last. Absent a 話 marker,
+// Kakuyomu's actual scrape order (item.order) is trusted instead — chapters
+// are ordered separately (series.js renders the API's chapters array as-is;
+// backend/normalization.py already sequences it off raw scrape order, not a
+// client-reconstructed guess).
+const EPISODE_MARKERS = [/第\s*(\d+)\s*話/, /\bepisode\s*(\d+)\b/i];
 
-function itemOrder(item, kind) {
+function itemOrder(item) {
   const title = String(item.title ?? item.titleRaw ?? '');
-  const [native, english] = MARKERS[kind];
+  const [native, english] = EPISODE_MARKERS;
   const semantic = title.match(native) || title.match(english);
   return semantic ? Number(semantic[1]) : numericKey(item.order);
 }
 
-/** Stable numerical ordering for API rows whose order may arrive as text.
- * `kind` picks which marker denotes an item's own number — 'episode' (話)
- * for episode rows, 'chapter' (部/章) for chapter cards — so one never
- * matches the other's reference to it. */
-export function sortByNumericOrder(items, kind = 'episode') {
+/** Stable numerical ordering for episode rows whose order may arrive as text. */
+export function sortByNumericOrder(items) {
   return [...items].sort((left, right) => {
-    const leftOrder = itemOrder(left, kind);
-    const rightOrder = itemOrder(right, kind);
+    const leftOrder = itemOrder(left);
+    const rightOrder = itemOrder(right);
     if (leftOrder !== rightOrder) return leftOrder - rightOrder;
     const leftId = String(left.episodeId ?? left.chapterId ?? left.titleRaw ?? left.title ?? '');
     const rightId = String(right.episodeId ?? right.chapterId ?? right.titleRaw ?? right.title ?? '');
