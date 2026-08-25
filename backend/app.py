@@ -208,6 +208,12 @@ def list_series(user: str = Depends(interactive_user), store: Storage = Depends(
     for item in series:
         progress = store.get_progress(user, item["id"])
         item["lastReadEpisodeId"] = progress["lastReadEpisodeId"] if progress else None
+        # Computed fresh on every read, not stored — same self-healing posture
+        # as normalize_series_index's chapter rebuild. synopsisEn was always
+        # plain prose with real paragraph breaks; it was just never rendered
+        # as anything but one flat escaped <p>, so this fixes every existing
+        # series immediately, no re-translation or migration required.
+        item["synopsisHtml"] = render_markdown(item.get("synopsisEn") or "")
     return {"series": series}
 
 @app.get("/api/ingest/series/{series_id}")

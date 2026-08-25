@@ -20,7 +20,15 @@ function card(item) {
   const continueLink = item.lastReadEpisodeId
     ? `<a class="button" href="#/read/${encodeURIComponent(item.id)}/${encodeURIComponent(item.lastReadEpisodeId)}">Continue reading ${iconArrowRight()}</a>`
     : '';
-  return `<div class="card-row" data-series-id="${esc(item.id)}"><a class="card" href="#/series/${encodeURIComponent(item.id)}"><h2>${esc(item.titleEn || 'Waiting for browser sync')}</h2><div>${esc(item.authorEn || 'Kakuyomu')}</div><p class="muted">${esc(item.synopsisEn || 'Open the work landing page in Kakuyomu to sync it.')}</p><span class="badge">${item.knownEpisodeIds.length} episodes</span>${badge}${syncBadge}</a><div class="card-actions">${continueLink}<button class="secondary" type="button" data-remove-step="ask">Remove</button></div></div>`;
+  // synopsisHtml is rendered and sanitized server-side (app.py's list_series)
+  // — trusted HTML. A card is a preview, not the full page, so it keeps the
+  // single muted <p> treatment rather than the series page's full paragraph
+  // spacing; the fallback only fires for a cached response predating the field.
+  // synopsisHtml can itself contain multiple <p> blocks — a <p> wrapper
+  // around that would be invalid nested-<p> markup the browser silently
+  // mangles, so this is a <div>, not a <p>, despite the "muted" text look.
+  const synopsis = item.synopsisHtml || (item.synopsisEn ? `<p>${esc(item.synopsisEn)}</p>` : '<p>Open the work landing page in Kakuyomu to sync it.</p>');
+  return `<div class="card-row" data-series-id="${esc(item.id)}"><a class="card" href="#/series/${encodeURIComponent(item.id)}"><h2>${esc(item.titleEn || 'Waiting for browser sync')}</h2><div>${esc(item.authorEn || 'Kakuyomu')}</div><div class="muted card-synopsis">${synopsis}</div><span class="badge">${item.knownEpisodeIds.length} episodes</span>${badge}${syncBadge}</a><div class="card-actions">${continueLink}<button class="secondary" type="button" data-remove-step="ask">Remove</button></div></div>`;
 }
 
 export async function library() {

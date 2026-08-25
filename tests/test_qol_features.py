@@ -33,6 +33,44 @@ class ListSeriesProgressTests(unittest.TestCase):
         self.assertIsNone(result["series"][0]["lastReadEpisodeId"])
 
 
+class ListSeriesSynopsisRenderingTests(unittest.TestCase):
+    """synopsisEn was always plain prose with real paragraph breaks — it just
+    landed in the UI as one flat escaped <p>, collapsing every break, bold,
+    and italic the translator wrote. list_series now renders it through the
+    same markdown pipeline episode translations already use, computed fresh
+    on every read so an already-translated series is fixed with no
+    re-translation or migration needed."""
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+
+    def test_blank_line_paragraphs_become_separate_p_tags(self) -> None:
+        self.store.add_series({"id": "series", "titleEn": "Series", "synopsisEn": "First paragraph.\n\nSecond paragraph."})
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        html = result["series"][0]["synopsisHtml"]
+        self.assertEqual(html.count("<p>"), 2)
+        self.assertIn("<p>First paragraph.</p>", html)
+        self.assertIn("<p>Second paragraph.</p>", html)
+
+    def test_bold_markdown_renders_as_strong(self) -> None:
+        self.store.add_series({"id": "series", "titleEn": "Series", "synopsisEn": "A **bold** claim."})
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertIn("<strong>bold</strong>", result["series"][0]["synopsisHtml"])
+
+    def test_missing_synopsis_renders_to_empty_string_not_an_error(self) -> None:
+        self.store.add_series({"id": "series", "titleEn": "Series"})
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertEqual(result["series"][0]["synopsisHtml"], "")
+
+    def test_raw_html_in_synopsis_is_stripped_not_executed(self) -> None:
+        # Defense in depth: even though this field only ever comes from
+        # DeepSeek or a manual edit, never third-party HTML, synopsisHtml is
+        # injected as trusted innerHTML on the frontend — it must go through
+        # the same sanitizer as episode content, not a lesser one.
+        self.store.add_series({"id": "series", "titleEn": "Series", "synopsisEn": "Safe text. <script>alert(1)</script>"})
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertNotIn("<script", result["series"][0]["synopsisHtml"])
+
+
 class GetEpisodeTitleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.store = MemoryStorage()

@@ -77,7 +77,14 @@ export async function seriesPage(seriesId, chapterId) {
     ? `<button class="secondary" id="translate-remaining">Translate remaining ${untranslatedCount}</button>`
     : '';
 
-  app.innerHTML = `${chrome()}<a href="#/">${iconArrowLeft()} Library</a><h1>${esc(item.titleEn || 'Waiting for metadata')}</h1><p>${esc(item.authorEn)}<br>${esc(item.synopsisEn)}</p>${telemetry}${syncTelemetry}${publicationBlock}${status}<p id="series-error" class="error hidden"></p><div class="toolbar">${continueLink}<button id="export">Download translated</button>${translateRemainingButton}<button class="secondary" id="sync-now">Sync now</button><button class="secondary" id="refresh-metadata">Refresh metadata</button><button class="secondary" id="edit-metadata">Edit metadata</button>${original}</div>${body}${metadataEditorDialog()}`;
+  // synopsisHtml is rendered and sanitized server-side (app.py's list_series,
+  // via markdown_renderer.render_markdown) — trusted HTML, safe to inline
+  // directly. Fall back to escaped plain text only if an older cached
+  // response never carried the field.
+  const authorLine = item.authorEn ? `<h2 class="byline">${esc(item.authorEn)}</h2>` : '';
+  const synopsisBlock = item.synopsisHtml || (item.synopsisEn ? `<p>${esc(item.synopsisEn)}</p>` : '');
+
+  app.innerHTML = `${chrome()}<a href="#/">${iconArrowLeft()} Library</a><h1>${esc(item.titleEn || 'Waiting for metadata')}</h1>${authorLine}<div class="synopsis">${synopsisBlock}</div>${telemetry}${syncTelemetry}${publicationBlock}${status}<p id="series-error" class="error hidden"></p><div class="toolbar">${continueLink}<button id="export">Download translated</button>${translateRemainingButton}<button class="secondary" id="sync-now">Sync now</button><button class="secondary" id="refresh-metadata">Refresh metadata</button><button class="secondary" id="edit-metadata">Edit metadata</button>${original}</div>${body}${metadataEditorDialog()}`;
   wireChrome();
 
   on('#export', 'click', async () => {
