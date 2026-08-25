@@ -1,0 +1,22 @@
+version = 0.1
+
+# Pinned so `sam deploy` (no flags) can't silently drift to another region —
+# this app's default AWS CLI profile is us-east-1 (~/.aws/config's [default]),
+# so an operator who forgets --region would otherwise target the wrong
+# region entirely, not just fail loudly. The live stack has always been
+# ap-southeast-1 (Singapore); this file makes that the enforced default
+# instead of something every deploy command has to remember to type.
+#
+# profile is deliberately NOT pinned here: GitHub Actions (the documented
+# CI deploy path, AWS_LAMBDA_SETUP.md) authenticates via OIDC role
+# assumption, not a named local profile, so a hardcoded profile name in a
+# committed file would be wrong for that path. Pass --profile explicitly for
+# local deploys (kakuyomu-deployer, per this session's own work).
+[default.deploy.parameters]
+stack_name = "kakuyomu-reader"
+region = "ap-southeast-1"
+s3_bucket = "aws-sam-cli-managed-default-samclisourcebucket-wvc2bti08xfq"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "CognitoDomainPrefix=\"kakuyomu-402365885086\""
+confirm_changeset = false
+fail_on_empty_changeset = false

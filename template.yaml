@@ -68,10 +68,17 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref ReaderTable }
         - S3CrudPolicy: { BucketName: !Ref ReaderContentBucket }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt TranslationQueue.QueueName }
+      Environment:
+        Variables:
+          TRANSLATION_QUEUE_URL: !Ref TranslationQueue
       Events:
         AuthenticatedRoutes:
           Type: HttpApi
           Properties: { ApiId: !Ref ReaderApi, Path: '/api/{proxy+}', Method: ANY }
+        DeleteSeries:
+          Type: HttpApi
+          Properties: { ApiId: !Ref ReaderApi, Path: '/api/series/{series_id}', Method: DELETE }
 
   IngestFunction:
     Type: AWS::Serverless::Function
@@ -108,8 +115,47 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref ReaderTable }
         - S3CrudPolicy: { BucketName: !Ref ReaderContentBucket }
+        - SQSSendMessagePolicy: { QueueName: !GetAtt TranslationQueue.QueueName }
+      Environment:
+        Variables:
+          TRANSLATION_QUEUE_URL: !Ref TranslationQueue
       # No Events block: this Lambda is never behind ReaderApi. It is invoked
       # directly by SweepSchedule below, on its own IAM role, not API Gateway.
+  TranslationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      QueueName: !Sub '${AWS::StackName}-translation-dead-letter.fifo'
+
+  TranslationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      QueueName: !Sub '${AWS::StackName}-translation.fifo'
+      # The worker has 900 seconds; visibility must outlast it or SQS will
+      # redeliver a still-running translation and charge twice.
+      VisibilityTimeout: 960
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TranslationDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  TranslationWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: backend.translation_worker.handler
+      Timeout: 900
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ReaderTable }
+        - S3CrudPolicy: { BucketName: !Ref ReaderContentBucket }
+        - SQSPollerPolicy: { QueueName: !GetAtt TranslationQueue.QueueName }
+      Events:
+        TranslationJobs:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt TranslationQueue.Arn
+            BatchSize: 1
 
   SweepSchedulerRole:
     Type: AWS::IAM::Role
@@ -146,6 +192,55 @@ Resources:
         RoleArn: !GetAtt SweepSchedulerRole.Arn
         Input: '{}'
 
+  IngestSyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: backend.sync_handler.handler
+      # No SQS/DeepSeek policy — this Lambda only writes raw scraped text via
+      # Storage; translation happens later, on read or via the sweep above,
+      # never inline here.
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref ReaderTable }
+        - S3CrudPolicy: { BucketName: !Ref ReaderContentBucket }
+      # No Events block: this Lambda is never behind ReaderApi, same as
+      # SweepFunction. Invoked directly by IngestSyncSchedule below.
+
+  IngestSyncSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeIngestSyncFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt IngestSyncFunction.Arn
+
+  IngestSyncSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      # Same "always ENABLED, config flag is the real switch" shape as
+      # SweepSchedule above — see backend/sync_handler.py and config.yaml's
+      # ingest_sync block. Every 4 hours, not 5 minutes: this hits
+      # kakuyomu.jp's own servers on a schedule, unlike the sweep (which only
+      # ever talks to DeepSeek and this app's own storage), so it stays on
+      # the infrequent side of "periodic" by default even once enabled.
+      State: ENABLED
+      ScheduleExpression: rate(4 hours)
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      Target:
+        Arn: !GetAtt IngestSyncFunction.Arn
+        RoleArn: !GetAtt IngestSyncSchedulerRole.Arn
+        Input: '{}'
+
   ReaderUserPool:
     Type: AWS::Cognito::UserPool
     Properties:
@@ -162,6 +257,13 @@ Resources:
       AllowedOAuthFlows: [code]
       AllowedOAuthScopes: [openid, email]
       SupportedIdentityProviders: [COGNITO]
+      # Default is 30 days; this is a single-reader personal deployment where
+      # not having to re-authenticate matters more than a tight session
+      # window, so the refresh token (and therefore how long auth.js's
+      # silent-refresh loop can keep a browser signed in without the hosted
+      # UI) is stretched to 60.
+      RefreshTokenValidity: 60
+      TokenValidityUnits: { RefreshToken: days }
       # Placeholder, not the real callback: ReaderDistribution -> ReaderApi (as
       # a CloudFront origin) -> ReaderApi's JWT authorizer -> this client would
       # otherwise be a genuine three-resource cycle CloudFormation can't

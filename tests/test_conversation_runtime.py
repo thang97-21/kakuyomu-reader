@@ -90,7 +90,7 @@ class ReaderConversationTests(unittest.TestCase):
                 )
 
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"READER_THINKING_LOG_DIR": directory}), patch.object(reader_app, "DeepSeekTranslator", FakeTranslator):
-            result = reader_app.translate_episode("series", "ep-2", _="test", store=store)
+            result = reader_app._translate_episode("series", "ep-2", store)
             log_path = Path(directory) / "series_ep-2_THINKING.md"
             self.assertTrue(log_path.exists())
             self.assertIn("Checked episode continuity.", log_path.read_text(encoding="utf-8"))

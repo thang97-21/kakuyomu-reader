@@ -6,6 +6,7 @@ import {library} from './views/library.js';
 import {seriesPage} from './views/series.js';
 import {reader} from './views/reader.js';
 import {settings} from './views/settings.js';
+import {releases} from './views/releases.js';
 
 prefs.apply();
 prefs.watchSystemTheme();
@@ -27,6 +28,7 @@ function errorScreen(message) {
 const routes = [
   ['/', () => library()],
   ['/settings', () => settings()],
+  ['/releases', () => releases()],
   ['/series/:seriesId/:chapterId?', ({seriesId, chapterId}) => seriesPage(seriesId, chapterId)],
   ['/read/:seriesId/:episodeId', ({seriesId, episodeId}) => reader(seriesId, episodeId)],
 ];

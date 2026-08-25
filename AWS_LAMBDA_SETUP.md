@@ -25,12 +25,22 @@ stack neither configures nor permits an Amazon Bedrock model invocation.
    variables after stack creation. Generate the latter with `secrets.token_hex(32)`.
    The former is used exclusively by the DeepSeek Anthropic endpoint; never put
    either secret in `template.yaml`, `config.js`, GitHub variables, or logs.
+   `TranslationWorkerFunction` must receive the same `DEEPSEEK_API_KEY` after
+   deployment; it performs the long-running queued episode call and cannot
+   inherit the reader function's environment.
    `SweepFunction` (the optional background-translation sweep, off by default —
    see `auto_translate` in `config.yaml`) needs `DEEPSEEK_API_KEY` too, the same
    way and for the same reason as the other two Lambdas; it does not need
    `INGEST_BEARER_TOKEN`, since EventBridge Scheduler invokes it directly, never
    through an authenticated route. `template.yaml`'s `Globals` block only
    reaches the variables it lists — a fresh function is a fresh manual step.
+   `IngestSyncFunction` (the optional Kakuyomu sync, off by default — see
+   `ingest_sync` in `config.yaml`) needs `DEEPSEEK_API_KEY` for the same reason:
+   it calls the same metadata-translation path as the interactive ingestion
+   route whenever a series' scraped title/author/synopsis actually changed.
+   It does not need `INGEST_BEARER_TOKEN` either, for the same reason as
+   `SweepFunction` — Scheduler invokes it directly, and it talks to `Storage`
+   in-process rather than calling this app's own HTTP routes.
 
 ## First deployment
 
@@ -67,8 +77,20 @@ to invent one.
 2. Confirm an unauthenticated request to an interactive `/api/*` endpoint gets
    an API Gateway 401; confirm an ingestion POST without its bearer token gets
    the backend 401.
-3. Set the CloudFront `SiteUrl` and ingestion token in Tampermonkey, add a
-   work, then visit its Kakuyomu landing page to ingest metadata and episodes.
+3. Add a work with `POST /api/series` — `ingest_sync.enabled` ships `true` in
+   `config.yaml`, so nothing else needs flipping before this works. Either
+   run `IngestSyncFunction` once by hand (`aws lambda invoke`) or wait for
+   its 4-hour schedule; `PATCH /api/config` can still set
+   `ingest_sync.enabled: false` from Settings if you want to pause it later.
+   Episode discovery is automatic — `backend/kakuyomu_scraper.py`'s
+   `discover_series` parses the landing page's embedded data for the
+   complete episode list, no manual URL entry, no fallback path. The
+   Tampermonkey userscript this replaced is retired — `userscript/` no
+   longer exists in this repo. If discovery ever fails for a series
+   (Kakuyomu changed the underlying page structure; see `discover_series`'s
+   docstring for what that data actually is and why it's undocumented), that
+   series is skipped and logged until the parser is updated to match —
+   there is no manual-entry escape hatch by design.
 4. Open an untranslated episode, then reopen it on another signed-in device;
    the second read must render from S3 cache without a second DeepSeek call.
 5. Confirm progress and export; S3 contains the raw/translated Markdown while

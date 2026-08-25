@@ -22,3 +22,14 @@ export function download(filename, blob) {
   // Revoking immediately races the click in some browsers; one frame is enough.
   requestAnimationFrame(() => URL.revokeObjectURL(url));
 }
+
+/** dd/mm/yy - HH:MM, in the viewer's local time. Kakuyomu's own timestamps
+ * (lastKakuyomuUpdateAt, episode publishedAt) are UTC ISO strings; this is
+ * for reading them, not for anything that round-trips back to the API. */
+export function formatKakuyomuTime(iso) {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(date.getDate())}/${pad(date.getMonth() + 1)}/${pad(date.getFullYear() % 100)} - ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}

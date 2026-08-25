@@ -1,0 +1,218 @@
+"""Coverage for this session's QoL pass: "continue reading" (list_series
+progress enrichment), the stale-title-after-translate fix (get_episode's new
+title field), and the two new on-demand actions (sync-now, translate-remaining)."""
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from backend import app as reader_app
+from backend.storage import MemoryStorage
+
+
+class ListSeriesProgressTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "series", "titleEn": "Series"})
+        self.store.save_episode({"seriesId": "series", "episodeId": "ep1", "order": 1, "title": "Ep 1", "rawText": "JP"})
+
+    def test_series_with_no_progress_has_no_last_read_episode(self) -> None:
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertIsNone(result["series"][0]["lastReadEpisodeId"])
+
+    def test_series_with_progress_reports_the_last_read_episode(self) -> None:
+        self.store.set_progress("reader-1", "series", "ep1")
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertEqual(result["series"][0]["lastReadEpisodeId"], "ep1")
+
+    def test_progress_is_scoped_to_the_requesting_user(self) -> None:
+        self.store.set_progress("someone-else", "series", "ep1")
+        result = reader_app.list_series(user="reader-1", store=self.store)
+        self.assertIsNone(result["series"][0]["lastReadEpisodeId"])
+
+
+class GetEpisodeTitleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "series", "titleEn": "Series"})
+
+    def test_untranslated_episode_returns_the_raw_title(self) -> None:
+        self.store.save_episode({"seriesId": "series", "episodeId": "ep1", "order": 1, "title": "第1話　Hello", "rawText": "JP"})
+        result = reader_app.get_episode("series", "ep1", _="reader-1", store=self.store)
+        self.assertEqual(result["title"], "第1話　Hello")
+
+    def test_translated_episode_returns_the_formatted_title(self) -> None:
+        self.store.save_episode({"seriesId": "series", "episodeId": "ep1", "order": 1, "title": "第1話　Hello", "rawText": "JP"})
+        self.store.save_translation("series", "ep1", "## A Fine Beginning\n\nBody text.", "<h2>A Fine Beginning</h2><p>Body text.</p>")
+        result = reader_app.get_episode("series", "ep1", _="reader-1", store=self.store)
+        self.assertEqual(result["title"], "Episode 1 - A Fine Beginning")
+
+
+class _FakeTranslator:
+    def translate(self, system, prompt, *, max_output_tokens, top_p, thinking):
+        if "<book_publication>" in prompt:
+            return json.dumps({"catchphraseEn": "A translated hook", "introductionEn": "A translated blurb."})
+        return json.dumps({"titleEn": "T", "authorEn": "A", "synopsisEn": "S"})
+
+
+class SyncSeriesNowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "999", "titleEn": ""})
+        self._translator_patch = patch.object(reader_app, "translator", lambda deepseek_config: _FakeTranslator())
+        self._translator_patch.start()
+        self.addCleanup(self._translator_patch.stop)
+
+    def test_404s_for_an_untracked_series(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.sync_series_now("nope", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_runs_the_same_discovery_sync_handler_uses_for_one_series(self) -> None:
+        landing = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps({
+            "props": {"pageProps": {"__APOLLO_STATE__": {
+                "Work:999": {"title": "T", "introduction": "S", "author": {"__ref": "UserAccount:1"}, "tableOfContentsV2": [], "lastEpisodePublishedAt": "2026-01-01T00:00:00Z"},
+                "UserAccount:1": {"activityName": "A"},
+            }}}
+        }) + "</script>"
+        with patch("backend.sync_handler.fetch", return_value=landing), patch("backend.sync_handler.sleep_between_requests"):
+            result = reader_app.sync_series_now("999", _="reader-1", store=self.store)
+        self.assertEqual(result, {"ingested": 0, "errors": []})
+        self.assertIsNotNone(self.store.get_series("999")["lastSyncedAt"])
+
+
+class _Queue:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, object]] = []
+
+    def send_message(self, **kwargs: object) -> None:
+        self.messages.append(kwargs)
+
+
+class TranslateRemainingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "series", "titleEn": "Series"})
+        self.store.save_episode({"seriesId": "series", "episodeId": "ep1", "order": 1, "title": "One", "rawText": "JP"})
+        self.store.save_episode({"seriesId": "series", "episodeId": "ep2", "order": 2, "title": "Two", "rawText": "JP"})
+        self.store.save_translation("series", "ep1", "EN", "<p>EN</p>")
+
+    def test_404s_for_an_untracked_series(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.translate_remaining("nope", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_queues_only_the_untranslated_episodes_in_order(self) -> None:
+        queue = _Queue()
+        with patch.dict(os.environ, {"TRANSLATION_QUEUE_URL": "https://queue.example"}), patch("backend.translation_queue._sqs_client", queue):
+            result = reader_app.translate_remaining("series", _="reader-1", store=self.store)
+        self.assertEqual(result, {"queued": 1})
+        self.assertEqual(len(queue.messages), 1)
+        self.assertEqual(json.loads(queue.messages[0]["MessageBody"])["episodeId"], "ep2")
+
+    def test_queue_not_configured_surfaces_as_503_not_a_silent_partial_result(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.translate_remaining("series", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 503)
+
+
+class RefreshMetadataTests(unittest.TestCase):
+    """POST /api/series/{id}/metadata/refresh — the manual override that's
+    now the only way to retranslate title/author/synopsis once a series is
+    past its first sync (backend/sync_handler.py's status == "pending" gate)."""
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "999", "status": "active", "titleEn": "Old Curated Title", "titleRaw": "Old Raw"})
+        self._translator_patch = patch.object(reader_app, "translator", lambda deepseek_config: _FakeTranslator())
+        self._translator_patch.start()
+        self.addCleanup(self._translator_patch.stop)
+
+    def _landing(self, title: str = "New Raw Title", author: str = "New Author", synopsis: str = "New synopsis.") -> str:
+        return '<script id="__NEXT_DATA__" type="application/json">' + json.dumps({
+            "props": {"pageProps": {"__APOLLO_STATE__": {
+                "Work:999": {"title": title, "introduction": synopsis, "author": {"__ref": "UserAccount:1"}, "tableOfContentsV2": []},
+                "UserAccount:1": {"activityName": author},
+            }}}
+        }) + "</script>"
+
+    def test_404s_for_an_untracked_series(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.refresh_metadata("nope", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_refetches_and_retranslates_regardless_of_prior_status(self) -> None:
+        with patch("backend.app.fetch", return_value=self._landing()), patch("backend.app.sleep_between_requests"):
+            result = reader_app.refresh_metadata("999", _="reader-1", store=self.store)
+        self.assertEqual(result, {"ok": True})
+        series = self.store.get_series("999")
+        self.assertEqual(series["titleEn"], "T")  # _FakeTranslator's fixed output
+        self.assertEqual(series["titleRaw"], "New Raw Title")
+
+    def test_kakuyomu_unreachable_returns_502_not_a_silent_no_op(self) -> None:
+        def broken_fetch(url):
+            raise RuntimeError("network blip")
+        with patch("backend.app.fetch", side_effect=broken_fetch), patch("backend.app.sleep_between_requests"):
+            with self.assertRaises(reader_app.HTTPException) as excinfo:
+                reader_app.refresh_metadata("999", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 502)
+
+    def test_discovery_failure_returns_502(self) -> None:
+        with patch("backend.app.fetch", return_value="<html>no next data here</html>"), patch("backend.app.sleep_between_requests"):
+            with self.assertRaises(reader_app.HTTPException) as excinfo:
+                reader_app.refresh_metadata("999", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 502)
+
+
+class PublicationTranslationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MemoryStorage()
+        self.store.add_series({"id": "series", "titleEn": "Series"})
+        self._translator_patch = patch.object(reader_app, "translator", lambda deepseek_config: _FakeTranslator())
+        self._translator_patch.start()
+        self.addCleanup(self._translator_patch.stop)
+
+    def _publication(self) -> dict:
+        return {
+            "isbn": "9784041177457",
+            "catchphraseRaw": "本のフック",
+            "introductionRaw": "本の紹介文",
+            "catchphraseEn": None,
+            "introductionEn": None,
+        }
+
+    def test_404s_for_an_untracked_series(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.translate_publication("nope", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_404s_when_no_publication_is_recorded(self) -> None:
+        with self.assertRaises(reader_app.HTTPException) as excinfo:
+            reader_app.translate_publication("series", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 404)
+
+    def test_saves_both_translated_publication_fields(self) -> None:
+        self.store.series["series"]["publication"] = self._publication()
+        result = reader_app.translate_publication("series", _="reader-1", store=self.store)
+        self.assertEqual(result, {"ok": True})
+        publication = self.store.get_series("series")["publication"]
+        self.assertEqual(publication["catchphraseEn"], "A translated hook")
+        self.assertEqual(publication["introductionEn"], "A translated blurb.")
+        self.assertTrue(publication["updatedAt"])
+
+    def test_malformed_translation_json_returns_502(self) -> None:
+        self.store.series["series"]["publication"] = self._publication()
+
+        class BrokenTranslator:
+            def translate(self, *args, **kwargs):
+                return "not json"
+
+        with patch.object(reader_app, "translator", lambda deepseek_config: BrokenTranslator()):
+            with self.assertRaises(reader_app.HTTPException) as excinfo:
+                reader_app.translate_publication("series", _="reader-1", store=self.store)
+        self.assertEqual(excinfo.exception.status_code, 502)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,7 +13,11 @@ It installs the complete declared set from `requirements.txt` (which includes
 These scripts produce the exact `system` and `messages` values the backend sends
 to DeepSeek, with `model`, endpoint, and `max_tokens` alongside them. They do
 not import the SDK, read any secret, contact DeepSeek, or fetch Kakuyomu.
-Kakuyomu access remains solely in the browser userscript.
+Kakuyomu access lives in `backend/kakuyomu_scraper.py`, called only by the
+opt-in scheduled sync (`backend/sync_handler.py`; see `config.yaml`'s
+`ingest_sync` block) — see `test_kakuyomu_scraper.py` for its own tests,
+which run against the captured fixtures in `dev/*.xml` and never touch the
+live site.
 
 ```powershell
 python tests/dry_run_metadata.py https://kakuyomu.jp/works/16818093093152263860 --title '作品名' --author '著者' --synopsis '紹介文' --output metadata-request.json

@@ -20,24 +20,36 @@ try:  # Lambda deploys backend/ as the package root.
     from conversation import CHECKPOINT_SYSTEM, ReaderConversation
     from deepseek import DeepSeekTranslator
     from prompts import episode_user_prompt
+    from markdown_renderer import render_markdown
     from storage import AWSStorage, ConversationConflict, MemoryStorage, Storage
     from thinking_log import write_thinking_log
+    from title_format import format_chapter_title, format_episode_title
+    from translation_queue import enqueue_translation
 except ModuleNotFoundError:  # Repository-root tests retain normal package imports.
     from backend.config import deep_merge, effective_config
     from backend.conversation import CHECKPOINT_SYSTEM, ReaderConversation
     from backend.deepseek import DeepSeekTranslator
     from backend.prompts import episode_user_prompt
+    from backend.markdown_renderer import render_markdown
     from backend.storage import AWSStorage, ConversationConflict, MemoryStorage, Storage
     from backend.thinking_log import write_thinking_log
+    from backend.title_format import format_chapter_title, format_episode_title
+    from backend.translation_queue import enqueue_translation
+
+try:  # Lambda deploys backend/ as the package root.
+    from kakuyomu_scraper import discover_series, fetch, sleep_between_requests
+except ModuleNotFoundError:  # Repository-root tests retain normal package imports.
+    from backend.kakuyomu_scraper import discover_series, fetch, sleep_between_requests
 
 ROOT = Path(__file__).resolve().parents[1]
 EPISODE_PROMPT = (ROOT / "reference" / "translation_instruction.md").read_text(encoding="utf-8")
 METADATA_PROMPT = (ROOT / "src" / "Deepseek" / "prompt" / "metadata_prompt_deepseek_en.xml").read_text(encoding="utf-8")
+PUBLICATION_PROMPT = (ROOT / "src" / "Deepseek" / "prompt" / "publication_prompt_deepseek_en.xml").read_text(encoding="utf-8")
 WORK_URL = re.compile(r"^https://kakuyomu\.jp/works/(?P<id>\d+)/?$")
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Kakuyomu Reader API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["https://kakuyomu.jp"], allow_methods=["GET", "POST", "PATCH", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
+app.add_middleware(CORSMiddleware, allow_origins=["https://kakuyomu.jp"], allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type"])
 
 
 def build_storage() -> Storage:
@@ -85,6 +97,8 @@ class EpisodeInput(BaseModel):
     rawText: str = Field(min_length=1, max_length=1_000_000)
 class ProgressInput(BaseModel):
     lastReadEpisodeId: str
+class TranslationEdit(BaseModel):
+    translatedText: str = Field(min_length=1, max_length=1_000_000)
 class ThinkingOverride(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool | None = None
@@ -105,6 +119,14 @@ class AutoTranslateOverride(BaseModel):
     # scheduled run picks up where it left off) but there's no reason to let the
     # knob invite a worse version of the same event.
     batch_size: int | None = Field(default=None, ge=1, le=5)
+class IngestSyncOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=20)
+    crawl_delay_seconds: float | None = Field(default=None, ge=2.0, le=30.0)
+    # Floor matches kakuyomu_scraper.CRAWL_DELAY_SECONDS's own reasoning —
+    # the Settings screen can slow this down, never speed it past the
+    # courteous default.
 class ConfigOverride(BaseModel):
     """PATCH /api/config's allowlist. Deliberately excludes endpoint/api_key_env/
     http_timeout_seconds and either prompt path — those are deploy-time config,
@@ -114,6 +136,7 @@ class ConfigOverride(BaseModel):
     episode_translation: CallConfigOverride | None = None
     metadata_translation: CallConfigOverride | None = None
     auto_translate: AutoTranslateOverride | None = None
+    ingest_sync: IngestSyncOverride | None = None
 
     @field_validator("model")
     @classmethod
@@ -173,8 +196,15 @@ def health(_: str = Depends(interactive_user)) -> dict[str, bool]:
     return {"ok": True}
 
 @app.get("/api/series")
-def list_series(_: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
-    return {"series": store.list_series()}
+def list_series(user: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    # One get_progress per series here beats the alternative of the library
+    # page firing its own N follow-up requests for "continue reading" — same
+    # number of Storage reads either way, one HTTP round trip instead of N.
+    series = store.list_series()
+    for item in series:
+        progress = store.get_progress(user, item["id"])
+        item["lastReadEpisodeId"] = progress["lastReadEpisodeId"] if progress else None
+    return {"series": series}
 
 @app.get("/api/ingest/series/{series_id}")
 def ingest_series_status(series_id: str, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, Any]:
@@ -201,6 +231,54 @@ def add_series(body: SeriesCreate, _: str = Depends(interactive_user), store: St
     which carries the API Gateway-verified Cognito JWT interactive_user() needs."""
     return _create_series(body.url, store)
 
+@app.delete("/api/series/{series_id}")
+def delete_series(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    """Untrack a series — its episodes, translations, and conversation state
+    go with it (Storage.delete_series). There was no way to do this at all
+    before; a stuck or duplicate-tracked series had to be lived with."""
+    if not store.get_series(series_id):
+        raise HTTPException(status_code=404, detail="Series not found")
+    store.delete_series(series_id)
+    return {"ok": True}
+
+@app.post("/api/series/{series_id}/sync")
+def sync_series_now(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    """The scheduled sweep (sync_handler.py) only runs on its own interval —
+    this is the same per-series work, on demand, so "why won't it check now"
+    has an answer other than "wait for the next tick"."""
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    try:  # Lambda deploys backend/ as the package root.
+        from sync_handler import sync_one_series
+    except ModuleNotFoundError:  # Repository-root tests retain normal package imports.
+        from backend.sync_handler import sync_one_series
+    config = effective_config(store.get_config())
+    return sync_one_series(series, store, batch_size=config["ingest_sync"]["batch_size"])
+
+@app.post("/api/series/{series_id}/translate-remaining")
+def translate_remaining(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, int]:
+    """Same enqueue_translation as opening one episode, just looped over the
+    series' whole untranslated backlog. Safe to fire all at once: the queue
+    is a FIFO keyed by seriesId (translation_queue.py), so the worker still
+    processes this series in order — which _translate_episode's prior-episode
+    context depends on — instead of racing itself."""
+    if not store.get_series(series_id):
+        raise HTTPException(status_code=404, detail="Series not found")
+    queued = 0
+    for summary in store.list_episodes(series_id):
+        episode_id = summary["episodeId"]
+        if store.has_translation(series_id, episode_id):
+            continue
+        try:
+            enqueue_translation(store, series_id, episode_id, force=False)
+            queued += 1
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception:
+            logger.exception("Bulk translate failed to queue %s/%s", series_id, episode_id)
+    return {"queued": queued}
+
 @app.post("/api/ingest/series")
 def ingest_series(body: SeriesCreate, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, Any]:
     """Userscript's '+ Track in reader' button. Bearer-only, same as every other
@@ -211,11 +289,17 @@ def ingest_series(body: SeriesCreate, _: None = Depends(require_ingestion), stor
 
 @app.post("/api/series/{series_id}/metadata")
 def save_metadata(series_id: str, body: MetadataInput, _: None = Depends(require_ingestion), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    return _save_metadata(series_id, body.titleRaw, body.authorRaw, body.synopsisRaw, store)
+
+def _save_metadata(series_id: str, title_raw: str, author_raw: str, synopsis_raw: str, store: Storage) -> dict[str, bool]:
+    """Shared by the interactive ingestion route above and the scheduled sync
+    Lambda (backend/sync_handler.py) — same DeepSeek call and validation
+    either way, the only difference is who scraped titleRaw/authorRaw/synopsisRaw."""
     if not store.get_series(series_id):
         raise HTTPException(status_code=404, detail="Series not found")
     config = effective_config(store.get_config())
     call_config = config["metadata_translation"]
-    prompt = f"<series_metadata>\n<title>{body.titleRaw}</title>\n<author>{body.authorRaw}</author>\n<synopsis>{body.synopsisRaw}</synopsis>\n</series_metadata>"
+    prompt = f"<series_metadata>\n<title>{title_raw}</title>\n<author>{author_raw}</author>\n<synopsis>{synopsis_raw}</synopsis>\n</series_metadata>"
     try:
         result = json.loads(translator(config["deepseek"]).translate(
             METADATA_PROMPT, prompt,
@@ -229,11 +313,63 @@ def save_metadata(series_id: str, body: MetadataInput, _: None = Depends(require
         raise HTTPException(status_code=502, detail="Metadata translator returned an invalid shape")
     store.update_series_metadata(series_id, {
         **result,
-        "titleRaw": body.titleRaw,
-        "authorRaw": body.authorRaw,
-        "synopsisRaw": body.synopsisRaw,
+        "titleRaw": title_raw,
+        "authorRaw": author_raw,
+        "synopsisRaw": synopsis_raw,
         "updatedAt": datetime.now(UTC).isoformat(),
     })
+    return {"ok": True}
+
+@app.post("/api/series/{series_id}/metadata/refresh")
+def refresh_metadata(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    """The manual override for the gate in sync_handler.py's
+    _refresh_metadata_if_changed: after a series' first sync, this button is
+    the only way titleEn/authorEn/synopsisEn ever get retranslated. Re-fetches
+    the live landing page rather than trusting whatever's already stored, so
+    a genuinely stale scrape gets fixed too, not just a re-run of old data."""
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    try:
+        landing_html = fetch(f"https://kakuyomu.jp/works/{series_id}")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Kakuyomu") from exc
+    finally:
+        sleep_between_requests()
+    discovered = discover_series(series_id, landing_html)
+    if discovered is None:
+        raise HTTPException(status_code=502, detail="Kakuyomu page discovery failed")
+    if not discovered["titleRaw"]:
+        raise HTTPException(status_code=502, detail="Kakuyomu returned empty series metadata")
+    return _save_metadata(series_id, discovered["titleRaw"], discovered["authorRaw"], discovered["synopsisRaw"], store)
+
+@app.post("/api/series/{series_id}/publication/translate")
+def translate_publication(series_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
+    return _save_publication_translation(series_id, store)
+
+def _save_publication_translation(series_id: str, store: Storage) -> dict[str, bool]:
+    series = store.get_series(series_id)
+    if not series:
+        raise HTTPException(status_code=404, detail="Series not found")
+    publication = series.get("publication")
+    if not publication:
+        raise HTTPException(status_code=404, detail="No publication recorded for this series")
+
+    config = effective_config(store.get_config())
+    call_config = config["metadata_translation"]
+    prompt = f"<book_publication>\n<catchphrase>{publication['catchphraseRaw']}</catchphrase>\n<introduction>{publication['introductionRaw']}</introduction>\n</book_publication>"
+    try:
+        result = json.loads(translator(config["deepseek"]).translate(
+            PUBLICATION_PROMPT, prompt,
+            max_output_tokens=call_config["max_output_tokens"],
+            top_p=call_config["top_p"],
+            thinking=call_config["thinking"],
+        ))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="Publication translator returned invalid JSON") from exc
+    if not isinstance(result, dict) or not all(isinstance(result.get(key), str) for key in ("catchphraseEn", "introductionEn")):
+        raise HTTPException(status_code=502, detail="Publication translator returned an invalid shape")
+    store.update_series_publication(series_id, {**publication, **result, "updatedAt": datetime.now(UTC).isoformat()})
     return {"ok": True}
 
 @app.post("/api/episodes")
@@ -252,7 +388,12 @@ def list_episodes(series_id: str, _: str = Depends(interactive_user), store: Sto
         full = store.get_episode(series_id, episode["episodeId"]) or {}
         translated_text = full.get("translatedText")
         row = {key: episode.get(key) for key in ("episodeId", "order", "chapterRaw", "publishedAt")}
-        row["title"] = _translated_title(translated_text, episode["title"]) if translated_text else episode["title"]
+        # Same normalization normalize_series_index applies when it builds
+        # the chapter cards — the frontend joins episodes to a chapter by
+        # this id, so it has to match or a merged "Chapter 4" card would
+        # still only show half its episodes when opened.
+        row["chapterId"] = format_chapter_title(row["chapterRaw"]) if row["chapterRaw"] else None
+        row["title"] = format_episode_title(episode["title"], _extract_h2(translated_text) if translated_text else None)
         row["translated"] = bool(translated_text)
         episodes.append(row)
     return {"episodes": episodes}
@@ -262,22 +403,59 @@ def get_episode(series_id: str, episode_id: str, _: str = Depends(interactive_us
     episode = store.get_episode(series_id, episode_id)
     if not episode:
         raise HTTPException(status_code=404, detail="Episode not found")
-    return {"rawText": episode["rawText"], "translatedText": episode.get("translatedText")}
+    translated = episode.get("translatedText")
+    # Same formatting list_episodes applies per row — the reader polls this
+    # route while a translation is in flight and uses the response as the
+    # episode's new canonical state, so without this the cached episode list
+    # keeps showing the pre-translation raw title until a hard reload.
+    title = format_episode_title(episode.get("title"), _extract_h2(translated) if translated else None)
+    return {"rawText": episode["rawText"], "translatedText": translated, "translatedHtml": episode.get("translatedHtml") or (render_markdown(translated) if translated else None), "title": title}
 
-@app.post("/api/episodes/{series_id}/{episode_id}/translate")
-def translate_episode(series_id: str, episode_id: str, force: bool = Query(False), _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, str]:
-    return _translate_episode(series_id, episode_id, store, force=force)
+@app.patch("/api/episodes/{series_id}/{episode_id}")
+def edit_translation(series_id: str, episode_id: str, body: TranslationEdit, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    episode = store.get_episode(series_id, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    html = render_markdown(body.translatedText)
+    store.save_translation(series_id, episode_id, body.translatedText, html)
+    # A hand edit changes canon. Drop the warmed transcript so the next
+    # translation rebuilds its prior-episode prefix from the edited output.
+    store.reset_conversation(series_id)
+    title = format_episode_title(episode.get("title", episode_id), _extract_h2(body.translatedText))
+    return {"translatedText": body.translatedText, "translatedHtml": html, "title": title}
 
-def _translate_episode(series_id: str, episode_id: str, store: Storage, *, force: bool = False) -> dict[str, str]:
-    """Shared by the interactive route above and the optional background sweep
-    (backend/sweep_handler.py) — same conversation/checkpoint machinery either
-    way, the only difference is who triggered it and whether they're waiting
-    on the HTTP response."""
+@app.get("/api/episodes/{series_id}/{episode_id}/translation")
+def get_translation_status(series_id: str, episode_id: str, _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
+    episode = store.get_episode(series_id, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    if episode.get("translatedText"):
+        return {"status": "completed"}
+    return store.get_translation_job(series_id, episode_id) or {"status": "idle"}
+
+@app.post("/api/episodes/{series_id}/{episode_id}/translate", status_code=status.HTTP_202_ACCEPTED)
+def translate_episode(series_id: str, episode_id: str, force: bool = Query(False), _: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
     episode = store.get_episode(series_id, episode_id)
     if not episode:
         raise HTTPException(status_code=404, detail="Episode not found")
     if episode.get("translatedText") and not force:
-        return {"translatedText": episode["translatedText"]}
+        return {"status": "completed"}
+    try:
+        return enqueue_translation(store, series_id, episode_id, force=force)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+def _translate_episode(series_id: str, episode_id: str, store: Storage, *, force: bool = False) -> dict[str, str]:
+    """Shared by the SQS worker and the optional background sweep queue.
+
+    The only route allowed to call this directly is a background worker; API
+    Gateway requests only enqueue work and poll the durable result."""
+    episode = store.get_episode(series_id, episode_id)
+    if not episode:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    if episode.get("translatedText") and not force:
+        text = episode["translatedText"]
+        return {"translatedText": text, "translatedHtml": episode.get("translatedHtml") or render_markdown(text)}
     series = store.get_series(series_id)
     if not series:
         raise HTTPException(status_code=404, detail="Series not found")
@@ -314,7 +492,8 @@ def _translate_episode(series_id: str, episode_id: str, store: Storage, *, force
         top_p=call_config["top_p"],
         thinking=call_config["thinking"],
     )
-    store.save_translation(series_id, episode_id, result.text)
+    rendered = render_markdown(result.text)
+    store.save_translation(series_id, episode_id, result.text, rendered)
     _archive_thinking_log(config, series_id=series_id, episode_id=episode_id, thinking=result.thinking_content)
     conversation.commit(episode=episode, prompt=prompt, text=result.text, usage=result.usage, caching=model_config.get("caching", {}))
     try:
@@ -323,7 +502,7 @@ def _translate_episode(series_id: str, episode_id: str, store: Storage, *, force
         # Translation is already durable; a later request reseeds the canonical
         # episode order, which is safer than overwriting another Lambda's turn.
         pass
-    return {"translatedText": result.text}
+    return {"translatedText": result.text, "translatedHtml": rendered}
 
 @app.patch("/api/progress/{series_id}")
 def set_progress(series_id: str, body: ProgressInput, user: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, bool]:
@@ -336,13 +515,16 @@ def set_progress(series_id: str, body: ProgressInput, user: str = Depends(intera
 def get_progress(series_id: str, user: str = Depends(interactive_user), store: Storage = Depends(get_storage)) -> dict[str, Any]:
     return store.get_progress(user, series_id) or {"lastReadEpisodeId": None}
 
-def _translated_title(translated: str, fallback: str) -> str:
-    """Same '## Episode Title' line the frontend's article() parser reads —
-    the raw scraped title is Japanese, which regex-strips to nothing below."""
+def _extract_h2(translated: str) -> str | None:
     for line in translated.splitlines():
         if line.startswith("## "):
             return line[3:].strip()
-    return fallback
+    return None
+
+
+def _translated_title(translated: str, fallback: str) -> str:
+    """Read the optional translated H2 while retaining the scraped title as fallback."""
+    return _extract_h2(translated) or fallback
 
 
 def _build_manifest(series: dict[str, Any], store: Storage) -> dict[str, Any]:
@@ -406,6 +588,8 @@ def patch_config(body: ConfigOverride, _: str = Depends(interactive_user), store
         patch["metadata_translation"] = body.metadata_translation.model_dump(exclude_none=True)
     if body.auto_translate is not None:
         patch["auto_translate"] = body.auto_translate.model_dump(exclude_none=True)
+    if body.ingest_sync is not None:
+        patch["ingest_sync"] = body.ingest_sync.model_dump(exclude_none=True)
     merged_override = deep_merge(store.get_config() or {}, patch)
     store.set_config(merged_override)
     return effective_config(merged_override)

@@ -26,14 +26,22 @@ const json = async (path, options) => (await request(path, options)).json();
 
 export const listSeries = () => json('/series');
 export const addSeries = url => json('/series', {method: 'POST', body: JSON.stringify({url})});
+export const deleteSeries = seriesId => json(`/series/${seriesId}`, {method: 'DELETE'});
 export const listEpisodes = seriesId => json(`/series/${seriesId}/episodes`);
 export const getEpisode = (seriesId, episodeId) => json(`/episodes/${seriesId}/${episodeId}`);
+export const editEpisode = (seriesId, episodeId, translatedText) =>
+  json(`/episodes/${seriesId}/${episodeId}`, {method: 'PATCH', body: JSON.stringify({translatedText})});
 export const translateEpisode = (seriesId, episodeId, {force = false} = {}) =>
   json(`/episodes/${seriesId}/${episodeId}/translate${force ? '?force=true' : ''}`, {method: 'POST'});
+export const getTranslationStatus = (seriesId, episodeId) => json(`/episodes/${seriesId}/${episodeId}/translation`);
 export const setProgress = (seriesId, lastReadEpisodeId) =>
   json(`/progress/${seriesId}`, {method: 'PATCH', body: JSON.stringify({lastReadEpisodeId})});
 export const getConfig = () => json('/config');
 export const patchConfig = body => json('/config', {method: 'PATCH', body: JSON.stringify(body)});
 export const exportSeries = seriesId => request(`/series/${seriesId}/export`);
+export const syncSeriesNow = seriesId => json(`/series/${seriesId}/sync`, {method: 'POST'});
+export const translateRemaining = seriesId => json(`/series/${seriesId}/translate-remaining`, {method: 'POST'});
+export const translatePublication = seriesId => json(`/series/${seriesId}/publication/translate`, {method: 'POST'});
+export const refreshMetadata = seriesId => json(`/series/${seriesId}/metadata/refresh`, {method: 'POST'});
 
 export {request};

@@ -18,9 +18,11 @@ from typing import Any
 try:  # Lambda deploys backend/ as the package root.
     from app import _translate_episode, build_storage
     from config import effective_config
+    from translation_queue import enqueue_translation
 except ModuleNotFoundError:  # Repository-root tests retain normal package imports.
     from backend.app import _translate_episode, build_storage
     from backend.config import effective_config
+    from backend.translation_queue import enqueue_translation
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +49,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             if store.has_translation(series["id"], episode_id):
                 continue
             try:
-                _translate_episode(series["id"], episode_id, store)
+                enqueue_translation(store, series["id"], episode_id, force=False)
                 translated += 1
             except Exception:
                 # One bad episode (malformed source, transient DeepSeek error)

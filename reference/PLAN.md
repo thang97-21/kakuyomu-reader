@@ -125,7 +125,7 @@ Reader SPA (any device/browser) — librarian-style browser, not a chat UI
   - "continue reading" via /api/progress
 ```
 
-New top-level directory: `D:\MTLS\kakuyomu-reader\` (`userscript/`, `backend/`, `frontend/`) — separate from `ts/` and `src/`'s EPUB pipeline; imports/reuses the DeepSeek client pattern, doesn't modify the pipeline itself.
+New top-level directory: `D:\kakuyomu-reader\` (`backend/`, `frontend/`) — separate from `ts/` and `src/`'s EPUB pipeline; imports/reuses the DeepSeek client pattern, doesn't modify the pipeline itself.
 
 ### 1. Userscript (`userscript/kakuyomu-sync.user.js`) — **written, this pass**
 
@@ -199,7 +199,7 @@ The navigation mirrors this repo's own `src/utility/librarian/` mental model —
 
 ## Step zero: reference bundle
 
-Before any of the above is built, assemble a self-contained handoff folder — `D:\MTLS\kakuyomu-reader\reference\` — so a fresh LLM building session has everything it needs without searching the wider repo. Copy, not move (originals stay in place, untouched):
+Before any of the above is built, assemble a self-contained handoff folder — `D:\kakuyomu-reader\reference\` — so a fresh LLM building session has everything it needs without searching the wider repo. Copy, not move (originals stay in place, untouched):
 
 - `PLAN.md` ← this plan file itself (architecture, constraints, endpoints, verification all live here already — no separate architecture doc needed).
 - `translation_instruction.md` ← `dev/ChatGPT Translator/Instruction_Gemini.md`, renamed on copy — the episode-translation system prompt, used unmodified content-wise; the old name was a leftover from when Gemini was the target backend, and the rename drops that now-inaccurate label rather than carrying it forward as trivia. The source file in `dev/` keeps its original name — this rename applies only to the copy living in `kakuyomu-reader/`.

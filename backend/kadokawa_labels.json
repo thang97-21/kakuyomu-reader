@@ -1,0 +1,32 @@
+{
+  "_source": "https://www.kadokawa.co.jp/label-list/ (KADOKAWA's own official label directory), cross-checked against https://en.wikipedia.org/wiki/List_of_light_novel_labels and https://en.wikipedia.org/wiki/Kadokawa_Sneaker_Bunko for English romanization",
+  "_confidence": "verified = independently cross-referenced against a Wikipedia article or KADOKAWA's own English-language site; attested = the standard romanization used by fan/industry sources (MyAnimeList, AniList, licensor sites) but not found on an official English KADOKAWA page; best-effort = a literal romanization with no found English-language precedent, lowest confidence",
+  "_live_confirmed": ["角川スニーカー文庫"],
+  "_scope": "ライトノベル (light novel) section of the label list, plus the handful of 文芸・文庫 general-fiction labels a web-novel-to-print deal could plausibly land in. Magazine, comic, and children's-book labels on the source page are out of scope for this app and omitted.",
+
+  "角川スニーカー文庫": {"en": "Kadokawa Sneaker Bunko", "confidence": "verified"},
+  "ファンタジア文庫": {"en": "Fantasia Bunko", "confidence": "verified", "note": "KADOKAWA's own site drops the 'Fujimi' prefix; Wikipedia's article title is 'Fujimi Fantasia Bunko' (the parent company, Fujimi Shobo). Keyed here on KADOKAWA's own shorter form since that's what Kakuyomu's own data is expected to echo."},
+  "電撃文庫": {"en": "Dengeki Bunko", "confidence": "verified"},
+  "ファミ通文庫": {"en": "Famitsu Bunko", "confidence": "attested"},
+  "MF文庫J": {"en": "MF Bunko J", "confidence": "verified"},
+  "角川ルビー文庫": {"en": "Kadokawa Ruby Bunko", "confidence": "attested"},
+  "角川ビーンズ文庫": {"en": "Kadokawa Beans Bunko", "confidence": "verified"},
+  "ビーズログ文庫": {"en": "B's-Log Bunko", "confidence": "attested"},
+  "MFブックス": {"en": "MF Books", "confidence": "verified"},
+  "カドカワBOOKS": {"en": "Kadokawa Books", "confidence": "verified"},
+  "電撃の新文芸": {"en": "Dengeki's New Fiction", "confidence": "best-effort", "note": "Newer imprint (prose-format, not the usual bunko trim size); no settled English name found. Literal reading of 新文芸 ('new literary fiction')."},
+  "ドラゴンノベルス": {"en": "Dragon Novels", "confidence": "attested"},
+  "ドラゴンブック": {"en": "Dragon Book", "confidence": "best-effort"},
+  "オシリス文庫": {"en": "Osiris Bunko", "confidence": "best-effort"},
+  "ジュエル文庫": {"en": "Jewel Bunko", "confidence": "best-effort"},
+  "ブシロードノベル": {"en": "Bushiroad Novels", "confidence": "attested"},
+  "TYPE-MOON BOOKS(小説)": {"en": "TYPE-MOON Books", "confidence": "verified", "note": "Already Latin-lettered at the source; (小説) is just '(novel)', dropped as redundant in English."},
+  "スリーズノベル": {"en": "Cerise Novel", "confidence": "best-effort", "note": "スリーズ transliterates French 'cerise' (cherry); no attested English usage found, this is the direct reading."},
+
+  "角川文庫": {"en": "Kadokawa Bunko", "confidence": "verified"},
+  "角川ホラー文庫": {"en": "Kadokawa Horror Bunko", "confidence": "attested"},
+  "メディアワークス文庫": {"en": "Media Works Bunko", "confidence": "verified"},
+  "富士見L文庫": {"en": "Fujimi L Bunko", "confidence": "attested"},
+  "角川新書": {"en": "Kadokawa Shinsho", "confidence": "verified"},
+  "角川ソフィア文庫": {"en": "Kadokawa Sophia Bunko", "confidence": "verified"}
+}

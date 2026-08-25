@@ -81,6 +81,28 @@ auto_translate:
   enabled: false
   batch_size: 3          # episodes per invocation, oldest-untranslated-first, across all tracked series
 
+# Same "optional pipeline" ethos as auto_translate above, but no longer
+# opt-in by default: replaces the Tampermonkey userscript
+# (userscript/kakuyomu-sync.user.js, retired) as the only discovery
+# mechanism left, so leaving it off means tracked series simply never pick
+# up new episodes at all. Every 4 hours, a scheduled Lambda
+# (backend/sync_handler.py) fetches each tracked series' landing page and
+# parses the embedded Apollo cache (kakuyomu_scraper.discover_series) for
+# the complete episode list — no manual URL entry, no registry to maintain.
+# That data is undocumented and could change shape without notice; a series
+# whose discovery fails is skipped and logged that run rather than crashing
+# the Lambda — there is no fallback path, so a real Kakuyomu markup change
+# means fixing the parser, not pasting URLs in the meantime. This still
+# fires on a schedule regardless of whether anyone is reading, which is a
+# real change in how this app talks to kakuyomu.jp's servers — the 4-hour
+# interval and the doubled Crawl-delay below are what keep that reasonable,
+# not the flag being off. Still live-editable to false via Settings if you
+# want to pause it.
+ingest_sync:
+  enabled: true
+  batch_size: 5           # new episodes fetched per invocation, across all tracked series
+  crawl_delay_seconds: 2  # kakuyomu.jp robots.txt carries an explicit Crawl-delay for at least one named crawler; this holds double that regardless of caller identity.
+
 # This is deliberately deploy-time-only and absent from the Settings API.
 # On a developer machine it resolves to ./THINKING; in Lambda it resolves to
 # /tmp/THINKING, which disappears when the execution environment is recycled.
